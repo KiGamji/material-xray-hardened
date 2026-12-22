@@ -234,6 +234,16 @@ class LiveKernelRoutingLeakTest {
                         tag = "TPROXY_NETD_DNS53",
                     ),
                 )
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = 0,
+                        protocol = "tcp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV4,
+                        dstPort = 853,
+                        tag = "TPROXY_NETD_DOT853",
+                    ),
+                )
 
                 val interceptedTags = env.tproxyPackets().map { it.tag }.toSet()
                 val leakedToIsp = env.ispPackets()
@@ -244,6 +254,7 @@ class LiveKernelRoutingLeakTest {
                         "TPROXY_PRIVATE_SPACE_UDP",
                         "TPROXY_SDK_SANDBOX_UDP",
                         "TPROXY_NETD_DNS53",
+                        "TPROXY_NETD_DOT853",
                     ),
                     interceptedTags,
                 )

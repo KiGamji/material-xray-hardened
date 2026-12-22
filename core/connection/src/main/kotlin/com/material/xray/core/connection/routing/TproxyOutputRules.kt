@@ -73,13 +73,16 @@ internal fun tproxyIpv6RejectRules(
             add("$IPV6 -t filter -A $chain -p udp --dport 53 -j $reject")
         }
         add("$IPV6 -t filter -A $chain -p tcp --dport 853 -j REJECT --reject-with tcp-reset")
+        add("$IPV6 -t filter -A $chain -p udp --dport 853 -j $reject")
     }
     if (plan.runtimeState.bypassLan) {
         if (!plan.runtimeState.rejectSystemIpv6Dns) {
             plan.routeProfileIds.toSortedSet().forEach { profileId ->
                 val profile = appUidRangeForProfile(profileId).tproxyArgument()
-                for (protocol in listOf("tcp", "udp")) {
-                    add("$IPV6 -t filter -A $chain -m owner --uid-owner $profile -p $protocol --dport 53 -j $reject")
+                for (port in listOf(53, 853)) {
+                    for (protocol in listOf("tcp", "udp")) {
+                        add("$IPV6 -t filter -A $chain -m owner --uid-owner $profile -p $protocol --dport $port -j $reject")
+                    }
                 }
             }
         }
@@ -277,9 +280,12 @@ private fun MutableList<String>.addDnsPort53OutputRules(
             }
         }
     } else {
-        // Android sends application DNS through a system resolver UID outside the managed app ranges.
-        for (protocol in listOf("tcp", "udp")) {
-            add("$tool -t mangle -A $chain -p $protocol --dport 53 -j MARK --set-xmark $baseMark/$groupMask")
+        // Android sends application DNS and Private DNS (DoT/DoQ 853) through a system resolver UID
+        // outside the managed app ranges; intercept both 53 and 853 so Private DNS never leaks direct.
+        for (port in listOf(53, 853)) {
+            for (protocol in listOf("tcp", "udp")) {
+                add("$tool -t mangle -A $chain -p $protocol --dport $port -j MARK --set-xmark $baseMark/$groupMask")
+            }
         }
     }
 }

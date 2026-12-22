@@ -530,10 +530,10 @@ class ConfigGeneratorTest {
         assertEquals("block", syntheticDnsRule.jsonObject["outboundTag"]!!.jsonPrimitive.content)
         assertTrue("port" !in syntheticDnsRule.jsonObject)
         assertTrue("network" !in syntheticDnsRule.jsonObject)
-        val dnsOverTlsRule = rules.first {
-            it.jsonObject["port"]?.jsonPrimitive?.content == "853"
-        }
-        assertEquals("direct", dnsOverTlsRule.jsonObject["outboundTag"]!!.jsonPrimitive.content)
+        assertTrue(
+            "DoT port 853 must not bypass the proxy via a direct rule",
+            rules.none { it.jsonObject["port"]?.jsonPrimitive?.content == "853" && it.jsonObject["outboundTag"]?.jsonPrimitive?.content == "direct" },
+        )
         val upstreamRule = rules.firstOrNull {
             it.jsonObject["inboundTag"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "default-dns"
         }

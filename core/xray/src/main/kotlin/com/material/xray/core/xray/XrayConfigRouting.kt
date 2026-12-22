@@ -281,7 +281,6 @@ private fun JsonArrayBuilder.addManagedDnsRules(
     hasDomesticDomains: Boolean,
     hasDomesticServers: Boolean,
 ) {
-    if (interceptedDnsInboundTags.isNotEmpty()) add(dnsOverTlsRoutingRule(interceptedDnsInboundTags))
     if (otherVpnDns?.serversFor(allowIpv6)?.isNotEmpty() == true) add(otherVpnDnsRoutingRule())
     // These two rules address the tags buildDns emits, so they have to be decided from the
     // same resolved lists. A stored list that IPv6 filtering empties leaves no tag to route.
@@ -332,19 +331,6 @@ private fun syntheticDnsPeerBlockRule(matcher: Map<String, JsonElement>, address
     matcher.forEach { (key, value) -> put(key, value) }
     put("ip", buildJsonArray { add(address) })
     put("outboundTag", "block")
-}
-
-private fun dnsOverTlsRoutingRule(dataInboundTags: List<String>) = buildJsonObject {
-    put("type", "field")
-    put(
-        "inboundTag",
-        buildJsonArray {
-            dataInboundTags.forEach { add(it) }
-        },
-    )
-    put("network", "tcp")
-    put("port", "853")
-    put("outboundTag", "direct")
 }
 
 private fun defaultDnsRoutingRule(target: XrayRouteTarget) = buildJsonObject {
