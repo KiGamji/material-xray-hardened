@@ -1,0 +1,243 @@
+package com.material.xray.core.connection.routing
+
+import com.material.xray.core.root.shellQuote
+import com.material.xray.core.xray.FirewallCommands
+import com.material.xray.core.xray.FirewallCommands.IPV4
+import com.material.xray.core.xray.FirewallCommands.IPV6
+import com.material.xray.core.xray.appTunAddressCidr
+import com.material.xray.core.xray.appTunIpv6AddressCidr
+import com.material.xray.core.xray.shellAnd
+
+internal object TunFirewallRules {
+    const val SYSTEM_DNS_MARK_HEX = "0x20000000"
+    const val SYSTEM_DNS_MARK_MASK_HEX = "0x30000000"
+    const val SYSTEM_DNS_MANGLE_CHAIN = "MXTDNS"
+    const val SYSTEM_DNS_FILTER_CHAIN = "MXTDF"
+    private const val APP_SOURCE_NAT_CHAIN = "MXTSNAT"
+
+    fun systemDnsFirewallSetupCommand(
+        tunName: String,
+        fwmark: Int,
+        appUid: Int,
+        bypassedRanges: List<IntRange>,
+        allowIpv6: Boolean,
+        dnsProxyActive: Boolean,
+        rejectSystemIpv6Dns: Boolean,
+    ): String {
+        val tun = shellQuote(tunName)
+        val rpFilterPath = shellQuote("/proc/sys/net/ipv4/conf/$tunName/rp_filter")
+        return buildList {
+            // Linux evaluates max(conf.all.rp_filter, conf.<dev>.rp_filter), so 2 (loose) overrides a strict all=1.
+            add("{ [ ! -e $rpFilterPath ] || echo 2 > $rpFilterPath; } 2>/dev/null || true")
+            if (!dnsProxyActive) {
+                addAll(systemDnsMangleSetup(IPV4, tun, fwmark, appUid, bypassedRanges))
+                if (allowIpv6) {
+                    addAll(systemDnsMangleSetup(IPV6, tun, fwmark, appUid, bypassedRanges))
+                }
+                addAll(systemDnsFilterSetup(IPV4, tun, fwmark, appUid, bypassedRanges, rejectPort53 = false))
+                addAll(
+                    systemDnsFilterSetup(
+                        tool = IPV6,
+                        tunName = tun,
+                        fwmark = fwmark,
+                        appUid = appUid,
+                        bypassedRanges = bypassedRanges,
+                        rejectPort53 = !allowIpv6 && rejectSystemIpv6Dns,
+                    ),
+                )
+            }
+        }.shellAnd()
+    }
+
+    fun systemDnsCleanupCommand(): String = buildList {
+        for (tool in listOf(IPV4, IPV6)) {
+            val cleanup = listOf(
+                "while $tool -t mangle -D OUTPUT -j $SYSTEM_DNS_MANGLE_CHAIN 2>/dev/null; do :; done",
+                "$tool -t mangle -F $SYSTEM_DNS_MANGLE_CHAIN 2>/dev/null || true",
+                "$tool -t mangle -X $SYSTEM_DNS_MANGLE_CHAIN 2>/dev/null || true",
+                "while $tool -t filter -D OUTPUT -j $SYSTEM_DNS_FILTER_CHAIN 2>/dev/null; do :; done",
+                "$tool -t filter -F $SYSTEM_DNS_FILTER_CHAIN 2>/dev/null || true",
+                "$tool -t filter -X $SYSTEM_DNS_FILTER_CHAIN 2>/dev/null || true",
+                FirewallCommands.absentChains(
+                    chains = listOf(SYSTEM_DNS_MANGLE_CHAIN, SYSTEM_DNS_FILTER_CHAIN),
+                    tables = listOf("mangle", "filter"),
+                    tools = listOf(tool),
+                ),
+            ).joinToString("; ")
+            val saveTool = tool.substringBefore(' ') + "-save"
+            add(
+                "if rules=\$($saveTool 2>/dev/null); then " +
+                    "case \"\$rules\" in *$SYSTEM_DNS_MANGLE_CHAIN*|*$SYSTEM_DNS_FILTER_CHAIN*) $cleanup;; esac; " +
+                    "else $cleanup; fi",
+            )
+        }
+    }.shellAnd()
+
+    fun tetherTransitionGuardCommand(
+        physicalRoute: TunManager.PhysicalRoute,
+        tetherForwardChain: String,
+    ): String {
+        val ipv4Upstream = shellQuote(physicalRoute.dev)
+        val ipv6Upstream = shellQuote(physicalRoute.ipv6Dev)
+        return buildList {
+            for ((tool, upstream) in listOf(IPV4 to ipv4Upstream, IPV6 to ipv6Upstream)) {
+                val reject = if (tool == IPV6) "REJECT --reject-with icmp6-no-route" else "REJECT --reject-with icmp-net-unreachable"
+                add("$tool -t filter -N $tetherForwardChain")
+                add("$tool -t filter -A $tetherForwardChain -i $upstream -j RETURN")
+                add("$tool -t filter -A $tetherForwardChain -j $reject")
+                add("$tool -t filter -I FORWARD 1 -j $tetherForwardChain")
+            }
+        }.shellAnd()
+    }
+
+    fun ipv6BypassSetupCommand(
+        tunName: String,
+        fwmark: Int,
+        bypassTable: Int,
+        physicalRoute: TunManager.PhysicalRoute,
+    ): String {
+        val preferredDev = shellQuote(physicalRoute.ipv6Dev)
+        val excludedTun = shellQuote(tunName)
+        return "{ v6_line=\$(ip -6 route show table all default dev $preferredDev 2>/dev/null | head -n 1); " +
+            "if [ -z \"\$v6_line\" ]; then " +
+            "v6_line=\$(ip -6 route show table all 2>/dev/null | while IFS= read -r rline; do " +
+            "case \"\$rline\" in 'default '*) " +
+            "case \" \$rline \" in *\" dev \"${excludedTun}\" \"*|*' dev tun'*|*' dev xray'*|*' dev v4-'*|*' dev dummy0 '*|*' dev lo '*) continue;; esac; " +
+            "printf '%s\\n' \"\$rline\"; break;; esac; done); fi; " +
+            "if [ -n \"\$v6_line\" ]; then " +
+            "v6_via=; v6_dev=; set -f; set -- \$v6_line; set +f; " +
+            "while [ \$# -gt 0 ]; do case \"\$1\" in via) v6_via=\$2; shift 2;; dev) v6_dev=\$2; shift 2;; *) shift;; esac; done; " +
+            "if [ -n \"\$v6_dev\" ]; then " +
+            "if [ -n \"\$v6_via\" ]; then ip -6 route replace default via \"\$v6_via\" dev \"\$v6_dev\" table $bypassTable; " +
+            "else ip -6 route replace default dev \"\$v6_dev\" table $bypassTable; fi && " +
+            "ip -6 rule add fwmark $fwmark table $bypassTable prio 10; fi; fi; }"
+    }
+
+    fun appSourceNatSetupCommand(
+        tunName: String,
+        appRoutesWithRanges: List<Pair<Int, List<IntRange>>>,
+        allowIpv6: Boolean,
+    ): String {
+        val tun = shellQuote(tunName)
+        val ipv4Commands = buildList {
+            add("$IPV4 -t nat -N $APP_SOURCE_NAT_CHAIN")
+            appRoutesWithRanges.forEach { (routeIndex, ranges) ->
+                val tunIp = appTunAddressCidr(routeIndex).substringBefore('/')
+                ranges.forEach { range ->
+                    val arg = rangeArgument(range)
+                    add(
+                        "$IPV4 -t nat -A $APP_SOURCE_NAT_CHAIN -o $tun -m owner --uid-owner $arg " +
+                            "! -s $tunIp/32 -j SNAT --to-source $tunIp",
+                    )
+                }
+            }
+            add("$IPV4 -t nat -I POSTROUTING 1 -j $APP_SOURCE_NAT_CHAIN")
+        }
+        val ipv6Commands = if (allowIpv6) {
+            val rules = buildList {
+                appRoutesWithRanges.forEach { (routeIndex, ranges) ->
+                    val tunIpv6 = appTunIpv6AddressCidr(routeIndex).substringBefore('/')
+                    ranges.forEach { range ->
+                        val arg = rangeArgument(range)
+                        add(
+                            "$IPV6 -t nat -A $APP_SOURCE_NAT_CHAIN -o $tun -m owner --uid-owner $arg " +
+                                "! -s $tunIpv6/128 -j SNAT --to-source $tunIpv6",
+                        )
+                    }
+                }
+                add("$IPV6 -t nat -I POSTROUTING 1 -j $APP_SOURCE_NAT_CHAIN")
+            }.shellAnd()
+            listOf(
+                "if $IPV6 -t nat -N $APP_SOURCE_NAT_CHAIN 2>/dev/null; then " +
+                    "if $rules 2>/dev/null; then true; else " +
+                    "while $IPV6 -t nat -D POSTROUTING -j $APP_SOURCE_NAT_CHAIN 2>/dev/null; do :; done; " +
+                    "$IPV6 -t nat -F $APP_SOURCE_NAT_CHAIN 2>/dev/null || true; " +
+                    "$IPV6 -t nat -X $APP_SOURCE_NAT_CHAIN 2>/dev/null || true; fi; fi",
+            )
+        } else {
+            emptyList()
+        }
+        return (ipv4Commands + ipv6Commands).shellAnd()
+    }
+
+    fun appSourceNatCleanupCommand(): String = buildList {
+        for (tool in listOf(IPV4, IPV6)) {
+            val cleanup = listOf(
+                "while $tool -t nat -D POSTROUTING -j $APP_SOURCE_NAT_CHAIN 2>/dev/null; do :; done",
+                "$tool -t nat -F $APP_SOURCE_NAT_CHAIN 2>/dev/null || true",
+                "$tool -t nat -X $APP_SOURCE_NAT_CHAIN 2>/dev/null || true",
+            ).joinToString("; ")
+            val saveTool = tool.substringBefore(' ') + "-save"
+            add(
+                "if rules=\$($saveTool 2>/dev/null); then " +
+                    "case \"\$rules\" in *$APP_SOURCE_NAT_CHAIN*) $cleanup;; esac; " +
+                    "else $cleanup; fi",
+            )
+        }
+    }.shellAnd()
+
+    private fun systemDnsMangleSetup(
+        tool: String,
+        tunName: String,
+        fwmark: Int,
+        appUid: Int,
+        bypassedRanges: List<IntRange>,
+    ): List<String> = buildList {
+        add("$tool -t mangle -N $SYSTEM_DNS_MANGLE_CHAIN")
+        addAll(systemDnsExemptions(tool, "mangle", SYSTEM_DNS_MANGLE_CHAIN, tunName, fwmark, appUid, bypassedRanges))
+        for (protocol in listOf("udp", "tcp")) {
+            add(
+                "$tool -t mangle -A $SYSTEM_DNS_MANGLE_CHAIN -p $protocol --dport 53 " +
+                    "-j MARK --set-xmark $SYSTEM_DNS_MARK_HEX/$SYSTEM_DNS_MARK_MASK_HEX",
+            )
+        }
+        add("$tool -t mangle -I OUTPUT 1 -j $SYSTEM_DNS_MANGLE_CHAIN")
+    }
+
+    private fun systemDnsFilterSetup(
+        tool: String,
+        tunName: String,
+        fwmark: Int,
+        appUid: Int,
+        bypassedRanges: List<IntRange>,
+        rejectPort53: Boolean,
+    ): List<String> = buildList {
+        val udpReject = if (tool == IPV6) "REJECT --reject-with icmp6-no-route" else "REJECT --reject-with icmp-port-unreachable"
+        add("$tool -t filter -N $SYSTEM_DNS_FILTER_CHAIN")
+        addAll(systemDnsExemptions(tool, "filter", SYSTEM_DNS_FILTER_CHAIN, tunName, fwmark, appUid, bypassedRanges))
+        add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p tcp --dport 853 -j REJECT --reject-with tcp-reset")
+        add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p udp --dport 853 -j $udpReject")
+        if (rejectPort53) {
+            add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
+            add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p udp --dport 53 -j $udpReject")
+        }
+        add("$tool -t filter -I OUTPUT 1 -j $SYSTEM_DNS_FILTER_CHAIN")
+    }
+
+    private fun systemDnsExemptions(
+        tool: String,
+        table: String,
+        chain: String,
+        tunName: String,
+        fwmark: Int,
+        appUid: Int,
+        bypassedRanges: List<IntRange>,
+    ): List<String> = buildList {
+        if (appUid > 0) {
+            add("$tool -t $table -A $chain -m owner --gid-owner $appUid -j RETURN")
+            add("$tool -t $table -A $chain -m owner --uid-owner $appUid -j RETURN")
+        }
+        if (fwmark > 0) {
+            add("$tool -t $table -A $chain -m mark --mark $fwmark -j RETURN")
+        }
+        add("$tool -t $table -A $chain -o lo -j RETURN")
+        add("$tool -t $table -A $chain -o $tunName -j RETURN")
+        val loopback = if (tool == IPV6) "::1/128" else "127.0.0.0/8"
+        add("$tool -t $table -A $chain -d $loopback -j RETURN")
+        bypassedRanges.forEach { range ->
+            add("$tool -t $table -A $chain -m owner --uid-owner ${rangeArgument(range)} -j RETURN")
+        }
+    }
+
+    private fun rangeArgument(range: IntRange): String = if (range.first == range.last) "${range.first}" else "${range.first}-${range.last}"
+}

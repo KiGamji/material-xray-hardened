@@ -45,7 +45,7 @@ class LiveKernelRoutingLeakTest {
             try {
                 val tunSetup = tunManager.configureTun(
                     tunName = "wlan1",
-                    appRouteCount = 0,
+                    appRouteCount = 1,
                     allowIpv6 = false,
                     processId = tunPid,
                 )
@@ -53,6 +53,7 @@ class LiveKernelRoutingLeakTest {
                 val physicalRoute = requireNotNull(tunManager.detectPhysicalRoute("wlan1"))
                 assertEquals("wlan0", physicalRoute.dev)
 
+                val forcedAppUid = 10_333
                 val routing = tunManager.applyRouting(
                     tunName = "wlan1",
                     fwmark = 255,
@@ -61,11 +62,25 @@ class LiveKernelRoutingLeakTest {
                     physicalRoute = physicalRoute,
                     allowIpv6 = false,
                     bypassUids = setOf(LiveNetnsEnvironment.APP_UID, LiveNetnsEnvironment.BYPASS_APP_UID),
+                    appTunRoutes = listOf(TunManager.AppTunRoute(index = 1, routeTable = 110, uids = setOf(forcedAppUid))),
                     routeProfileIds = setOf(0),
                     appUid = LiveNetnsEnvironment.APP_UID,
                     dnsProxyActive = false,
                 )
                 assertTrue("applyRouting failed: ${routing.error}", routing.success)
+
+                // WebRTC socket explicitly bound to physical wlan0 IP (192.168.100.2) has its source IP rewritten to 10.0.1.1 so Xray's per-app source matcher works!
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = forcedAppUid,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "TUN_WEBRTC_BOUND_SRC",
+                        bindSrcIp = LiveNetnsEnvironment.WLAN_IPV4,
+                    ),
+                )
 
                 // Normal app IPv4 AND system netd (UID 0) UDP/TCP 53 go into wlan1 TUN; DoT 853 & IPv6 are rejected (0 leak at ISP!).
                 assertEquals(
@@ -137,9 +152,15 @@ class LiveKernelRoutingLeakTest {
                     ),
                 )
 
-                val tunTags = env.tunPackets().map { it.tag }.toSet()
+                val tunCaptured = env.tunPackets()
+                val tunTags = tunCaptured.map { it.tag }.toSet()
                 val ispTags = env.ispPackets().map { it.tag }.toSet()
-                assertTrue("Expected TUN to capture TUN_APP_V4 and TUN_NETD_DNS53_V4, got $tunTags", setOf("TUN_APP_V4", "TUN_NETD_DNS53_V4").all { it in tunTags })
+                assertTrue(
+                    "Expected TUN to capture TUN_APP_V4, TUN_NETD_DNS53_V4, and TUN_WEBRTC_BOUND_SRC, got $tunTags",
+                    setOf("TUN_APP_V4", "TUN_NETD_DNS53_V4", "TUN_WEBRTC_BOUND_SRC").all { it in tunTags },
+                )
+                val webrtcPkt = tunCaptured.first { it.tag == "TUN_WEBRTC_BOUND_SRC" }
+                assertEquals("Expected WebRTC bound socket source IP rewritten to 10.0.1.1", "10.0.1.1", webrtcPkt.srcIp)
                 assertEquals(setOf("TUN_BYPASS_APP", "XRAY_MARKED_EGRESS"), ispTags)
             } finally {
                 env.killDaemon(tunPid)

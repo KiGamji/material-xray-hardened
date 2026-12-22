@@ -199,8 +199,8 @@ class TunManagerTest {
         assertTrue(commands.any { it.contains("iptables-save") && it.contains("*MXTP*") })
         assertEquals(4, commands.size)
         assertTrue(commands[0].contains("route replace unreachable default table 102"))
-        assertTrue(commands[0].contains("rule add iif lo uidrange 10000-10000 table 102 prio 11999"))
-        assertTrue(commands[0].contains("rule add iif lo uidrange 10002-99999 table 102 prio 11999"))
+        assertTrue(commands[0].contains("rule add iif lo uidrange 10000-10000 table 102 prio 9984"))
+        assertTrue(commands[0].contains("rule add iif lo uidrange 10002-99999 table 102 prio 9984"))
         assertTrue(commands[0].contains("| ip -batch -"))
         assertTrue(commands[0].contains("| ip -6 -batch -"))
         assertTrue(commands[1].contains("ip route flush table 100"))
@@ -209,9 +209,10 @@ class TunManagerTest {
         assertTrue(commands[2].contains("route replace unreachable default table 110"))
         assertTrue(commands[2].contains("route replace default dev wlan1 src 10.0.0.1 table 100"))
         assertTrue(commands[2].contains("route replace default dev wlan1 src 10.0.1.1 table 110"))
-        assertTrue(commands[2].contains("rule add iif lo uidrange 10000-10000 table 100 prio 12010"))
-        assertTrue(commands[2].contains("rule add iif lo uidrange 10002-10002 table 110 prio 12000"))
-        assertTrue(commands[3].contains("rule del iif lo uidrange 10000-10000 table 102 prio 11999"))
+        assertTrue(commands[2].contains("rule add iif lo uidrange 10000-10000 table 100 prio 9990"))
+        assertTrue(commands[2].contains("rule add iif lo uidrange 10002-10002 table 110 prio 9985"))
+        assertTrue(commands[2].contains("-t nat -A MXTSNAT -o 'wlan1' -m owner --uid-owner 10002 ! -s 10.0.1.1/32 -j SNAT --to-source 10.0.1.1"))
+        assertTrue(commands[3].contains("rule del iif lo uidrange 10000-10000 table 102 prio 9984"))
         assertTrue(commands[3].contains("v4_remaining=\$(ip rule show table 102)"))
         assertTrue(commands[3].contains("v6_remaining=\$(ip -6 rule show table 102)"))
         commands.forEach { command ->
@@ -243,7 +244,7 @@ class TunManagerTest {
         assertTrue(manager.usesDynamicLocalAddresses())
         assertFalse(commands.any { it == LocalAddresses.COMMAND })
         val command = commands.joinToString("\n")
-        assertTrue(command.contains("fwmark 0x10000000/0x10000000 table 100 prio 11998"))
+        assertTrue(command.contains("fwmark 0x10000000/0x10000000 table 100 prio 9983"))
         assertTrue(command.contains("iptables -w 2 -t mangle -A MXTP -i 'wlan0' -j RETURN"))
         assertTrue(command.contains("iptables -w 2 -t mangle -A MXTP -m addrtype --dst-type LOCAL -j RETURN"))
         assertTrue(
@@ -453,10 +454,10 @@ class TunManagerTest {
 
         assertTrue(result.success)
         val removal = commands.single { it.contains("remaining=\$(ip rule show table 102") }
-        assertTrue(removal.contains("rule del iif lo uidrange 10000-99999 table 102 prio 11999"))
+        assertTrue(removal.contains("rule del iif lo uidrange 10000-99999 table 102 prio 9984"))
         assertTrue(removal.contains("ip -force -batch"))
         assertTrue(removal.contains("ip -6 -force -batch"))
-        assertTrue(removal.contains("*'11999:'*) false"))
+        assertTrue(removal.contains("*'9984:'*) false"))
         commands.forEach { command ->
             assertEquals(0, shProcess(command, syntaxOnly = true).start().waitFor())
         }
@@ -560,7 +561,7 @@ class TunManagerTest {
         assertFalse(result.success)
         assertEquals(3, commands.size)
         assertTrue(commands[0].contains("route replace unreachable default table 102"))
-        assertTrue(commands[0].contains("table 102 prio 11999"))
+        assertTrue(commands[0].contains("table 102 prio 9984"))
         assertTrue(commands[0].contains("ip -6 -batch"))
     }
 
@@ -611,7 +612,7 @@ class TunManagerTest {
         assertFalse(result.success)
         assertEquals(1, commands.size)
         assertTrue(commands.single().contains("route replace unreachable default table 102"))
-        assertTrue(commands.single().contains("table 102 prio 11999"))
+        assertTrue(commands.single().contains("table 102 prio 9984"))
     }
 
     @Test
@@ -719,6 +720,9 @@ class TunManagerTest {
         val errOut = errProc.inputStream.bufferedReader().readText()
         assertTrue("Timed out running permissionDeniedIp: $errOut", errProc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
         assertTrue(errProc.exitValue() != 0)
+        assertEquals("wlan0", TunManager.PhysicalRoute("wlan0", "192.0.2.1", "main").socketInterface)
+        assertNull(TunManager.PhysicalRoute("v4-rmnet_data0", null, "main").socketInterface)
+        assertEquals("rmnet_data0", TunManager.PhysicalRoute("v4-rmnet_data0", null, "main").ipv6Dev)
     }
 
     private fun shProcess(command: String, syntaxOnly: Boolean = false): ProcessBuilder {

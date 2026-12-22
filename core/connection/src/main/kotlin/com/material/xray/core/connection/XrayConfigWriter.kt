@@ -143,7 +143,7 @@ internal class XrayConfigWriter(
         // A hand-edited config replaces generation wholesale, but not the identifiers this connect
         // just allocated: the API endpoint and the inbounds have to be the current ones or the
         // stats clients talk to nothing and the firewall rule guards the wrong port.
-        val overrideOutboundInterface = physicalRoute?.dev?.takeIf { managesSystemRouting && !unboundTproxy }
+        val overrideOutboundInterface = physicalRoute?.socketInterface?.takeIf { managesSystemRouting && !unboundTproxy }
         if (
             writeOverride(
                 runtimeSettings = runtimeSettings,
@@ -330,7 +330,7 @@ internal class XrayConfigWriter(
             routingDomainMatcher = settings.routingDomainMatcher,
             routingFallbackOutbound = settings.routingFallbackOutbound,
             appProxyRoutes = config.appRoutingPlan.proxyRoutes,
-            physicalInterface = config.physicalRoute?.dev,
+            physicalInterface = config.physicalRoute?.socketInterface,
             xrayApiEndpoint = config.xrayApiEndpoint,
             xrayBufferSizeKiB = settings.xrayBufferSizeKiB,
             tunMtu = settings.tunMtu,

@@ -101,7 +101,15 @@ class TunManager internal constructor(
         val dev: String,
         val gateway: String?,
         val table: String?,
-    )
+    ) {
+        /** Physical interface suitable for dual-stack `SO_BINDTODEVICE`; null on IPv4-only 464XLAT CLAT links. */
+        val socketInterface: String?
+            get() = dev.takeUnless { it.startsWith(CLAT_INTERFACE_PREFIX) }
+
+        /** Underlying physical interface for IPv6 when [dev] is a 464XLAT `v4-<phys>` CLAT tunnel. */
+        val ipv6Dev: String
+            get() = dev.removePrefix(CLAT_INTERFACE_PREFIX)
+    }
 
     data class RoutingResult(
         val success: Boolean,
@@ -241,32 +249,45 @@ class TunManager internal constructor(
         detectPhysicalRouteFromRouteGet(tunName)?.let { return it }
 
         val result = executeCommand("ip route show table all 2>/dev/null | grep '^default '")
-        return result.output
+        val candidates = result.output
             .lineSequence()
             .mapNotNull { parseDefaultRoute(it) }
+            .filterNot { route -> isManagedOrLoopbackInterface(route.dev, tunName) }
+            .sortedWith(
+                compareBy<PhysicalRoute> { it.dev.startsWith(CLAT_INTERFACE_PREFIX) }
+                    .thenByDescending { it.gateway != null }
+                    .thenBy { it.dev },
+            )
+            .toList()
+        candidates.firstOrNull()?.let { return it }
+
+        val ipv6Result = executeCommand("ip -6 route show table all 2>/dev/null | grep '^default '")
+        return ipv6Result.output
+            .lineSequence()
+            .mapNotNull { parseDefaultRoute(it) }
+            .filterNot { route -> isManagedOrLoopbackInterface(route.dev, tunName) || route.dev.startsWith(CLAT_INTERFACE_PREFIX) }
             .sortedWith(compareByDescending<PhysicalRoute> { it.gateway != null }.thenBy { it.dev })
-            .firstOrNull { route ->
-                route.dev != tunName &&
-                    !route.dev.startsWith("tun") &&
-                    !route.dev.startsWith("xray") &&
-                    route.dev != "dummy0"
-            }
+            .firstOrNull()
     }
 
     private suspend fun detectPhysicalRouteFromRouteGet(tunName: String): PhysicalRoute? {
         val result = executeCommand("ip route get 1.1.1.1 2>/dev/null")
         if (!result.isSuccess) return null
 
-        return result.output
+        val route = result.output
             .lineSequence()
             .mapNotNull { parseDefaultRoute(it) }
-            .firstOrNull { route ->
-                route.dev != tunName &&
-                    !route.dev.startsWith("tun") &&
-                    !route.dev.startsWith("xray") &&
-                    route.dev != "dummy0"
-            }
+            .firstOrNull { candidate -> !isManagedOrLoopbackInterface(candidate.dev, tunName) }
+            ?: return null
+        if (!route.dev.startsWith(CLAT_INTERFACE_PREFIX)) return route
+        return route
     }
+
+    private fun isManagedOrLoopbackInterface(dev: String, tunName: String): Boolean = dev == tunName ||
+        dev.startsWith("tun") ||
+        dev.startsWith("xray") ||
+        dev == "dummy0" ||
+        dev == "lo"
 
     suspend fun applyRouting(
         tunName: String,
@@ -364,8 +385,13 @@ class TunManager internal constructor(
         if (cleanExistingState) {
             val setupCommands = buildList {
                 add(tetherCleanupCommand())
-                add(systemDnsCleanupCommand())
+                if (tunnelTetheredClients) {
+                    add(TunFirewallRules.tetherTransitionGuardCommand(physicalRoute, TETHER_FORWARD_CHAIN))
+                }
+                add(TunFirewallRules.systemDnsCleanupCommand())
+                add(TunFirewallRules.appSourceNatCleanupCommand())
                 add("ip rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
+                add("ip -6 rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
                 add(removeManagedRoutingTablesCommand(routeTables, "ip rule"))
                 add(removeManagedRoutingTablesCommand(routeTables, "ip -6 rule"))
                 add(flushRouteTablesCommand(routeTables, "ip route"))
@@ -399,19 +425,28 @@ class TunManager internal constructor(
             }
             addAll(ipv6UidRoutingCommands.map { it.removePrefix("ip -6 ") })
         }
-        val systemDnsCommand = systemDnsFirewallSetupCommand(
+        val systemDnsCommand = TunFirewallRules.systemDnsFirewallSetupCommand(
             tunName = tunName,
             fwmark = fwmark,
             appUid = appUid,
-            bypassUids = bypassUids,
+            bypassedRanges = includedUidRanges(bypassUids - appUid),
             allowIpv6 = allowIpv6,
             dnsProxyActive = dnsProxyActive,
             rejectSystemIpv6Dns = rejectSystemIpv6Dns,
         )
-        val setupCommand = ipBatchCommand(ipv4Setup, ipv6 = false) +
-            " && " + ipBatchCommand(ipv6Setup, ipv6 = true) +
-            " && " + systemDnsCommand
-        val setupResult = executeCommand(setupCommand)
+        val extraSetup = buildList {
+            add(ipBatchCommand(ipv4Setup, ipv6 = false))
+            add(ipBatchCommand(ipv6Setup, ipv6 = true))
+            if (allowIpv6) {
+                add(TunFirewallRules.ipv6BypassSetupCommand(tunName, fwmark, bypassTable, physicalRoute))
+            }
+            add(systemDnsCommand)
+            if (appTunRoutes.isNotEmpty()) {
+                val routesWithRanges = appTunRoutes.map { route -> route.index to includedUidRanges(route.uids) }
+                add(TunFirewallRules.appSourceNatSetupCommand(tunName, routesWithRanges, allowIpv6))
+            }
+        }.joinToString(" && ")
+        val setupResult = executeCommand(extraSetup)
         if (!setupResult.isSuccess) return setupResult.toRoutingError("IP routing setup")
 
         var tetherDynamicLocalAddresses: Boolean? = null
@@ -487,9 +522,11 @@ class TunManager internal constructor(
         val routeTables = listOf(bypassTable, routeTable, updateGuardTable, blockTable) + appTables
         val commands = listOf(
             tetherCleanupCommand(),
-            systemDnsCleanupCommand(),
+            TunFirewallRules.systemDnsCleanupCommand(),
+            TunFirewallRules.appSourceNatCleanupCommand(),
             "ip rule del fwmark $fwmark table main prio 10 2>/dev/null || true",
             "ip rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true",
+            "ip -6 rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true",
             "ip rule del fwmark $routeMark table $routeTable prio 20 2>/dev/null || true",
             removeManagedRoutingTablesCommand(routeTables, "ip rule"),
             removeManagedRoutingTablesCommand(routeTables, "ip -6 rule"),
@@ -581,130 +618,7 @@ class TunManager internal constructor(
 
     private fun tetherRoutingRuleCommand(routeTable: Int, ruleCommand: String = "ip rule"): String = "$ruleCommand add fwmark $TETHER_MARK_HEX/$TETHER_MARK_HEX table $routeTable prio $TETHER_RULE_PRIORITY"
 
-    private fun systemDnsRoutingRuleCommand(routeTable: Int, ruleCommand: String = "ip rule"): String = "$ruleCommand add fwmark $SYSTEM_DNS_MARK_HEX/$SYSTEM_DNS_MARK_MASK_HEX table $routeTable prio $SYSTEM_DNS_RULE_PRIORITY"
-
-    private fun systemDnsFirewallSetupCommand(
-        tunName: String,
-        fwmark: Int,
-        appUid: Int,
-        bypassUids: Set<Int>,
-        allowIpv6: Boolean,
-        dnsProxyActive: Boolean,
-        rejectSystemIpv6Dns: Boolean,
-    ): String {
-        val tun = shellQuote(tunName)
-        val rpFilterPath = shellQuote("/proc/sys/net/ipv4/conf/$tunName/rp_filter")
-        val bypassedRanges = includedUidRanges(bypassUids - appUid)
-        return buildList {
-            // Linux evaluates max(conf.all.rp_filter, conf.<dev>.rp_filter), so 2 (loose) overrides a strict all=1.
-            add("{ [ ! -e $rpFilterPath ] || echo 2 > $rpFilterPath; } 2>/dev/null || true")
-            if (!dnsProxyActive) {
-                addAll(systemDnsMangleSetup(IPV4, tun, fwmark, appUid, bypassedRanges))
-                if (allowIpv6) {
-                    addAll(systemDnsMangleSetup(IPV6, tun, fwmark, appUid, bypassedRanges))
-                }
-                addAll(systemDnsFilterSetup(IPV4, tun, fwmark, appUid, bypassedRanges, rejectPort53 = false))
-                addAll(
-                    systemDnsFilterSetup(
-                        tool = IPV6,
-                        tunName = tun,
-                        fwmark = fwmark,
-                        appUid = appUid,
-                        bypassedRanges = bypassedRanges,
-                        rejectPort53 = !allowIpv6 && rejectSystemIpv6Dns,
-                    ),
-                )
-            }
-        }.shellAnd()
-    }
-
-    private fun systemDnsMangleSetup(
-        tool: String,
-        tunName: String,
-        fwmark: Int,
-        appUid: Int,
-        bypassedRanges: List<IntRange>,
-    ): List<String> = buildList {
-        add("$tool -t mangle -N $SYSTEM_DNS_MANGLE_CHAIN")
-        addAll(systemDnsExemptions(tool, "mangle", SYSTEM_DNS_MANGLE_CHAIN, tunName, fwmark, appUid, bypassedRanges))
-        for (protocol in listOf("udp", "tcp")) {
-            add(
-                "$tool -t mangle -A $SYSTEM_DNS_MANGLE_CHAIN -p $protocol --dport 53 " +
-                    "-j MARK --set-xmark $SYSTEM_DNS_MARK_HEX/$SYSTEM_DNS_MARK_MASK_HEX",
-            )
-        }
-        add("$tool -t mangle -I OUTPUT 1 -j $SYSTEM_DNS_MANGLE_CHAIN")
-    }
-
-    private fun systemDnsFilterSetup(
-        tool: String,
-        tunName: String,
-        fwmark: Int,
-        appUid: Int,
-        bypassedRanges: List<IntRange>,
-        rejectPort53: Boolean,
-    ): List<String> = buildList {
-        val udpReject = if (tool == IPV6) "REJECT --reject-with icmp6-no-route" else "REJECT --reject-with icmp-port-unreachable"
-        add("$tool -t filter -N $SYSTEM_DNS_FILTER_CHAIN")
-        addAll(systemDnsExemptions(tool, "filter", SYSTEM_DNS_FILTER_CHAIN, tunName, fwmark, appUid, bypassedRanges))
-        add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p tcp --dport 853 -j REJECT --reject-with tcp-reset")
-        add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p udp --dport 853 -j $udpReject")
-        if (rejectPort53) {
-            add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
-            add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p udp --dport 53 -j $udpReject")
-        }
-        add("$tool -t filter -I OUTPUT 1 -j $SYSTEM_DNS_FILTER_CHAIN")
-    }
-
-    private fun systemDnsExemptions(
-        tool: String,
-        table: String,
-        chain: String,
-        tunName: String,
-        fwmark: Int,
-        appUid: Int,
-        bypassedRanges: List<IntRange>,
-    ): List<String> = buildList {
-        if (appUid > 0) {
-            add("$tool -t $table -A $chain -m owner --gid-owner $appUid -j RETURN")
-            add("$tool -t $table -A $chain -m owner --uid-owner $appUid -j RETURN")
-        }
-        if (fwmark > 0) {
-            add("$tool -t $table -A $chain -m mark --mark $fwmark -j RETURN")
-        }
-        add("$tool -t $table -A $chain -o lo -j RETURN")
-        add("$tool -t $table -A $chain -o $tunName -j RETURN")
-        val loopback = if (tool == IPV6) "::1/128" else "127.0.0.0/8"
-        add("$tool -t $table -A $chain -d $loopback -j RETURN")
-        bypassedRanges.forEach { range ->
-            val arg = if (range.first == range.last) "${range.first}" else "${range.first}-${range.last}"
-            add("$tool -t $table -A $chain -m owner --uid-owner $arg -j RETURN")
-        }
-    }
-
-    private fun systemDnsCleanupCommand(): String = buildList {
-        for (tool in listOf(IPV4, IPV6)) {
-            val cleanup = listOf(
-                "while $tool -t mangle -D OUTPUT -j $SYSTEM_DNS_MANGLE_CHAIN 2>/dev/null; do :; done",
-                "$tool -t mangle -F $SYSTEM_DNS_MANGLE_CHAIN 2>/dev/null || true",
-                "$tool -t mangle -X $SYSTEM_DNS_MANGLE_CHAIN 2>/dev/null || true",
-                "while $tool -t filter -D OUTPUT -j $SYSTEM_DNS_FILTER_CHAIN 2>/dev/null; do :; done",
-                "$tool -t filter -F $SYSTEM_DNS_FILTER_CHAIN 2>/dev/null || true",
-                "$tool -t filter -X $SYSTEM_DNS_FILTER_CHAIN 2>/dev/null || true",
-                FirewallCommands.absentChains(
-                    chains = listOf(SYSTEM_DNS_MANGLE_CHAIN, SYSTEM_DNS_FILTER_CHAIN),
-                    tables = listOf("mangle", "filter"),
-                    tools = listOf(tool),
-                ),
-            ).joinToString("; ")
-            val saveTool = tool.substringBefore(' ') + "-save"
-            add(
-                "if rules=\$($saveTool 2>/dev/null); then " +
-                    "case \"\$rules\" in *$SYSTEM_DNS_MANGLE_CHAIN*|*$SYSTEM_DNS_FILTER_CHAIN*) $cleanup;; esac; " +
-                    "else $cleanup; fi",
-            )
-        }
-    }.shellAnd()
+    private fun systemDnsRoutingRuleCommand(routeTable: Int, ruleCommand: String = "ip rule"): String = "$ruleCommand add fwmark ${TunFirewallRules.SYSTEM_DNS_MARK_HEX}/${TunFirewallRules.SYSTEM_DNS_MARK_MASK_HEX} table $routeTable prio $SYSTEM_DNS_RULE_PRIORITY"
 
     private fun tetherSetupCommand(
         tunName: String,
@@ -717,29 +631,41 @@ class TunManager internal constructor(
         fakeDnsIpv6Pool: String? = null,
     ): String {
         val tun = shellQuote(tunName)
-        val upstream = shellQuote(upstreamInterface)
+        val ipv4Upstream = shellQuote(upstreamInterface)
+        val ipv6Upstream = shellQuote(upstreamInterface.removePrefix(CLAT_INTERFACE_PREFIX))
         val ipv4Lan = subtractCidrs(IPV4_LAN_CIDRS.takeIf { bypassLan }.orEmpty(), listOfNotNull(fakeDnsIpv4Pool))
         val ipv6Lan = subtractCidrs(IPV6_LAN_CIDRS.takeIf { bypassLan }.orEmpty(), listOfNotNull(fakeDnsIpv6Pool.takeIf { allowIpv6 }))
         val ipv4BypassCidrs = IPV4_ALWAYS_BYPASS_CIDRS + ipv4Lan
         val ipv6BypassCidrs = IPV6_ALWAYS_BYPASS_CIDRS + ipv6Lan
         return buildList {
-            add("echo 0 > ${shellQuote("/proc/sys/net/ipv4/conf/$tunName/rp_filter")} 2>/dev/null || true")
-            addAll(tetherMangleSetup(IPV4, tun, upstream, ipv4BypassCidrs, localAddresses, dynamicLocalAddresses))
+            add(tetherCleanupCommand())
+            add("echo 2 > ${shellQuote("/proc/sys/net/ipv4/conf/$tunName/rp_filter")} 2>/dev/null || true")
+            addAll(tetherMangleSetup(IPV4, tun, ipv4Upstream, ipv4BypassCidrs, localAddresses, dynamicLocalAddresses))
             addAll(tetherDnsSetup(IPV4, TETHER_DNS_IPV4, localAddresses, dynamicLocalAddresses))
             addAll(
                 tetherForwardSetup(
-                    IPV4,
-                    tun,
-                    upstream,
+                    tool = IPV4,
+                    tunName = tun,
+                    upstreamInterface = ipv4Upstream,
                     allowTraffic = true,
                     bypassCidrs = ipv4BypassCidrs,
+                    guardUndnatedDnsInput = !dynamicLocalAddresses,
                 ),
             )
             if (allowIpv6) {
-                addAll(tetherMangleSetup(IPV6, tun, upstream, ipv6BypassCidrs, localAddresses, dynamicLocalAddresses))
+                addAll(tetherMangleSetup(IPV6, tun, ipv6Upstream, ipv6BypassCidrs, localAddresses, dynamicLocalAddresses))
                 addAll(tetherDnsSetup(IPV6, TETHER_DNS_IPV6, localAddresses, dynamicLocalAddresses))
             }
-            addAll(tetherForwardSetup(IPV6, tun, upstream, allowIpv6, ipv6BypassCidrs))
+            addAll(
+                tetherForwardSetup(
+                    tool = IPV6,
+                    tunName = tun,
+                    upstreamInterface = ipv6Upstream,
+                    allowTraffic = allowIpv6,
+                    bypassCidrs = ipv6BypassCidrs,
+                    guardUndnatedDnsInput = allowIpv6 && !dynamicLocalAddresses,
+                ),
+            )
         }.shellAnd()
     }
 
@@ -910,7 +836,13 @@ class TunManager internal constructor(
         upstreamInterface: String,
         allowTraffic: Boolean,
         bypassCidrs: List<String>,
+        guardUndnatedDnsInput: Boolean = false,
     ): List<String> = buildList {
+        val reject = if (tool.startsWith("ip6tables")) {
+            "REJECT --reject-with icmp6-no-route"
+        } else {
+            "REJECT --reject-with icmp-net-unreachable"
+        }
         add("$tool -t filter -N $TETHER_FORWARD_CHAIN")
         add("$tool -t filter -A $TETHER_FORWARD_CHAIN -i $upstreamInterface -j RETURN")
         add("$tool -t filter -A $TETHER_FORWARD_CHAIN -i $tunName -j ACCEPT")
@@ -918,11 +850,6 @@ class TunManager internal constructor(
             add("$tool -t filter -A $TETHER_FORWARD_CHAIN -o $tunName -j ACCEPT")
             bypassCidrs.forEach { cidr ->
                 add("$tool -t filter -A $TETHER_FORWARD_CHAIN -d $cidr -j RETURN")
-            }
-            val reject = if (tool.startsWith("ip6tables")) {
-                "REJECT --reject-with icmp6-no-route"
-            } else {
-                "REJECT --reject-with icmp-net-unreachable"
             }
             add("$tool -t filter -A $TETHER_FORWARD_CHAIN -j $reject")
         } else {
@@ -945,6 +872,18 @@ class TunManager internal constructor(
             add("$tool -t filter -A $TETHER_INPUT_CHAIN -i $tunName -j RETURN")
             for (protocol in listOf("tcp", "udp")) {
                 add("$tool -t filter -A $TETHER_INPUT_CHAIN -p $protocol --dport 53 -j REJECT --reject-with icmp6-no-route")
+            }
+            add("$tool -t filter -I INPUT 1 -j $TETHER_INPUT_CHAIN")
+        } else if (guardUndnatedDnsInput) {
+            add("$tool -t filter -N $TETHER_INPUT_CHAIN")
+            add("$tool -t filter -A $TETHER_INPUT_CHAIN -i lo -j RETURN")
+            add("$tool -t filter -A $TETHER_INPUT_CHAIN -i $upstreamInterface -j RETURN")
+            add("$tool -t filter -A $TETHER_INPUT_CHAIN -i $tunName -j RETURN")
+            for (protocol in listOf("tcp", "udp")) {
+                add(
+                    "$tool -t filter -A $TETHER_INPUT_CHAIN -m mark --mark $TETHER_MARK_HEX/$TETHER_MARK_HEX " +
+                        "-p $protocol --dport 53 -j $reject",
+                )
             }
             add("$tool -t filter -I INPUT 1 -j $TETHER_INPUT_CHAIN")
         }
@@ -1124,21 +1063,18 @@ class TunManager internal constructor(
     }
 
     companion object {
+        private const val CLAT_INTERFACE_PREFIX = "v4-"
         private const val APP_ROUTE_TABLE_OFFSET = 10
         private const val UPDATE_GUARD_ROUTE_TABLE_OFFSET = 2
         private const val BLOCK_ROUTE_TABLE_OFFSET = 3
         private const val MAX_APP_TUN_ROUTES = 64
-        private const val APP_UID_RULE_PRIORITY = 12000
-        private const val DEFAULT_UID_RULE_PRIORITY = 12010
-        private const val UPDATE_GUARD_PRIORITY = 11999
-        internal const val TETHER_RULE_PRIORITY = 11998
-        private const val SYSTEM_DNS_RULE_PRIORITY = 11997
-        private const val BLOCK_UID_RULE_PRIORITY = 11996
+        private const val DEFAULT_UID_RULE_PRIORITY = 9990
+        private const val APP_UID_RULE_PRIORITY = 9985
+        private const val UPDATE_GUARD_PRIORITY = 9984
+        internal const val TETHER_RULE_PRIORITY = 9983
+        private const val SYSTEM_DNS_RULE_PRIORITY = 9982
+        private const val BLOCK_UID_RULE_PRIORITY = 9980
         private const val TETHER_MARK_HEX = "0x10000000"
-        private const val SYSTEM_DNS_MARK_HEX = "0x20000000"
-        private const val SYSTEM_DNS_MARK_MASK_HEX = "0x30000000"
-        internal const val SYSTEM_DNS_MANGLE_CHAIN = "MXTDNS"
-        internal const val SYSTEM_DNS_FILTER_CHAIN = "MXTDF"
         internal const val TETHER_PREROUTING_CHAIN = "MXTP"
         private const val TETHER_PREROUTING_STAGING_CHAIN = "MXTPN"
         private const val TETHER_DNS_CHAIN = "MXTD"

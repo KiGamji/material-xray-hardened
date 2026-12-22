@@ -164,13 +164,13 @@ class TproxyCompatibilityDetectorTest {
             ),
         )
 
-        // Active Root TUN tether rule (prio 11998 in IPv4 + IPv6) passes when MXTP is hooked in mangle PREROUTING.
+        // Active Root TUN tether rule (prio 9983 in IPv4 + IPv6) passes when MXTP is hooked in mangle PREROUTING.
         assertEquals(
             0,
             runCollisionCheck(
                 command = command,
-                ipv4Rules = "10:\tfrom all fwmark 0xff lookup 101\n11998:\tfrom all fwmark 0x10000000/0x10000000 lookup 100",
-                ipv6Rules = "11998:\tfrom all fwmark 0x10000000/0x10000000 lookup 100",
+                ipv4Rules = "10:\tfrom all fwmark 0xff lookup 101\n9983:\tfrom all fwmark 0x10000000/0x10000000 lookup 100",
+                ipv6Rules = "9983:\tfrom all fwmark 0x10000000/0x10000000 lookup 100",
                 tunTetherPreroutingHooked = true,
             ),
         )
@@ -178,7 +178,7 @@ class TproxyCompatibilityDetectorTest {
             42,
             runCollisionCheck(
                 command = command,
-                ipv4Rules = "11998:\tfrom all fwmark 0x10000000/0x10000000 lookup 100",
+                ipv4Rules = "9983:\tfrom all fwmark 0x10000000/0x10000000 lookup 100",
                 tunTetherPreroutingHooked = false,
             ),
         )
@@ -188,7 +188,7 @@ class TproxyCompatibilityDetectorTest {
             42,
             runCollisionCheck(
                 command = command,
-                ipv4Rules = "10500:\tfrom all fwmark 0x10000000/0x10000000 lookup 200\n11998:\tfrom all fwmark 0x10000000/0x10000000 lookup 100",
+                ipv4Rules = "10500:\tfrom all fwmark 0x10000000/0x10000000 lookup 200\n9983:\tfrom all fwmark 0x10000000/0x10000000 lookup 100",
                 tproxyOutputHooked = true,
                 tunTetherPreroutingHooked = true,
             ),
@@ -197,7 +197,7 @@ class TproxyCompatibilityDetectorTest {
             42,
             runCollisionCheck(
                 command = command,
-                ipv4Rules = "11998:\tfrom all fwmark 0x10000000/0x10000000 lookup 100",
+                ipv4Rules = "9983:\tfrom all fwmark 0x10000000/0x10000000 lookup 100",
                 ipv6Rules = "10500:\tfrom all fwmark 0x10000000/0x10000000 lookup 200",
                 tunTetherPreroutingHooked = true,
             ),
