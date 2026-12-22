@@ -269,6 +269,7 @@ class ConfigGenerator {
         tunMtu: Int = XrayRuntimeSettings.DEFAULT_TUN_MTU,
         inbounds: List<XrayInbound>? = null,
         outboundMark: Int? = null,
+        outboundInterface: String? = null,
         clearOutboundInterfaces: Boolean = false,
         sniffingMode: SniffingMode = SniffingMode.RouteOnly,
     ): String? {
@@ -294,10 +295,11 @@ class ConfigGenerator {
         }
         (original["outbounds"] as? JsonArray)?.let { outbounds ->
             val migrated = migrateLegacyOutbounds(outbounds)
-            patched["outbounds"] = if (outboundMark != null || clearOutboundInterfaces) {
+            patched["outbounds"] = if (outboundMark != null || !outboundInterface.isNullOrBlank() || clearOutboundInterfaces) {
                 patchSockoptRouting(
                     outbounds = migrated,
                     mark = outboundMark,
+                    outboundInterface = outboundInterface?.takeIf(String::isNotBlank),
                     clearInterfaces = clearOutboundInterfaces,
                 )
             } else {
@@ -311,23 +313,35 @@ class ConfigGenerator {
         return json.encodeToString(JsonObject.serializer(), JsonObject(patched))
     }
 
-    // A mark is set on every outbound, even ones without sockopt, since any of them may dial out.
+    // A mark is set on every dialing outbound so none of them can loop back into the tunnel, while
+    // mark == 0 strips root-only sockopt keys when an edited config is replayed under VpnService.
     private fun patchSockoptRouting(
         outbounds: JsonArray,
         mark: Int?,
+        outboundInterface: String?,
         clearInterfaces: Boolean,
     ): JsonArray = buildJsonArray {
         outbounds.forEach { outbound ->
             val outboundObject = outbound as? JsonObject
+            val protocol = (outboundObject?.get("protocol") as? JsonPrimitive)?.let { it.content }?.lowercase()
+            val nonDialing = protocol == "blackhole" || protocol == "loopback"
             val streamSettings = outboundObject?.get("streamSettings") as? JsonObject
             val sockopt = streamSettings?.get("sockopt") as? JsonObject
-            val needsPatch = mark != null || (clearInterfaces && sockopt?.containsKey("interface") == true)
-            if (outboundObject == null || !needsPatch) {
+            val addsSettings = !nonDialing && ((mark != null && mark > 0) || outboundInterface != null)
+            val removesSettings = (mark == 0 && sockopt?.containsKey("mark") == true) ||
+                ((clearInterfaces || outboundInterface != null) && sockopt?.containsKey("interface") == true)
+            if (outboundObject == null || (!addsSettings && !removesSettings)) {
                 add(outbound)
             } else {
                 val patchedSockopt = sockopt.orEmpty().toMutableMap().apply {
-                    if (mark != null) put("mark", JsonPrimitive(mark))
-                    if (clearInterfaces) remove("interface")
+                    when {
+                        mark != null && mark > 0 && !nonDialing -> put("mark", JsonPrimitive(mark))
+                        mark == 0 -> remove("mark")
+                    }
+                    when {
+                        outboundInterface != null && !nonDialing -> put("interface", JsonPrimitive(outboundInterface))
+                        clearInterfaces -> remove("interface")
+                    }
                 }
                 val patchedStream = streamSettings.orEmpty().toMutableMap().apply {
                     put("sockopt", JsonObject(patchedSockopt))

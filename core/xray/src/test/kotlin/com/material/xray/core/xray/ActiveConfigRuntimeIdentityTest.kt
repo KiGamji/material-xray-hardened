@@ -202,10 +202,47 @@ class ActiveConfigRuntimeIdentityTest {
             listOf("tproxy-in-default", "app-in-9"),
             rules[0].getValue("inboundTag").jsonArray.map { it.jsonPrimitive.content },
         )
-        assertEquals(
-            listOf("default-dns"),
-            rules[1].getValue("inboundTag").jsonArray.map { it.jsonPrimitive.content },
-        )
+        assertEquals("default-dns", rules[1].getValue("inboundTag").jsonArray.single().jsonPrimitive.content)
+    }
+
+    @Test
+    fun `Root TUN runtime identity applies fwmark and physical interface while VpnService strips root sockopt`() {
+        val edited = """
+            {
+              "inbounds": [{ "tag": "tun-in", "protocol": "tun" }],
+              "outbounds": [
+                { "tag": "proxy", "protocol": "vless", "streamSettings": { "sockopt": { "interface": "wlan0" } } },
+                { "tag": "direct", "protocol": "freedom" },
+                { "tag": "block", "protocol": "blackhole" }
+              ]
+            }
+        """.trimIndent()
+
+        val rootTun = generator.applyRuntimeIdentity(
+            configJson = edited,
+            tunName = "wlan1",
+            outboundMark = 255,
+            outboundInterface = "rmnet_data0",
+        ).parse()
+        val rootOutbounds = rootTun.getValue("outbounds").jsonArray.map { it.jsonObject }
+        val proxySockopt = rootOutbounds[0].getValue("streamSettings").jsonObject.getValue("sockopt").jsonObject
+        val directSockopt = rootOutbounds[1].getValue("streamSettings").jsonObject.getValue("sockopt").jsonObject
+        assertEquals(255, proxySockopt.getValue("mark").jsonPrimitive.content.toInt())
+        assertEquals("rmnet_data0", proxySockopt.getValue("interface").jsonPrimitive.content)
+        assertEquals(255, directSockopt.getValue("mark").jsonPrimitive.content.toInt())
+        assertEquals("rmnet_data0", directSockopt.getValue("interface").jsonPrimitive.content)
+        assertTrue("streamSettings" !in rootOutbounds[2])
+
+        val rootless = generator.applyRuntimeIdentity(
+            configJson = Json.encodeToString(JsonObject.serializer(), rootTun),
+            tunName = "xray0",
+            outboundMark = 0,
+            clearOutboundInterfaces = true,
+        ).parse()
+        val rootlessProxySockopt = rootless.getValue("outbounds").jsonArray[0].jsonObject
+            .getValue("streamSettings").jsonObject.getValue("sockopt").jsonObject
+        assertTrue("mark" !in rootlessProxySockopt)
+        assertTrue("interface" !in rootlessProxySockopt)
     }
 
     @Test

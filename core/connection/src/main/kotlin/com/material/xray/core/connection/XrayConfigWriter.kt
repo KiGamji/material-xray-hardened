@@ -143,13 +143,15 @@ internal class XrayConfigWriter(
         // A hand-edited config replaces generation wholesale, but not the identifiers this connect
         // just allocated: the API endpoint and the inbounds have to be the current ones or the
         // stats clients talk to nothing and the firewall rule guards the wrong port.
+        val overrideOutboundInterface = physicalRoute?.dev?.takeIf { managesSystemRouting && !unboundTproxy }
         if (
             writeOverride(
-                runtimeSettings,
-                xrayApiEndpoint,
-                effectiveInbounds,
-                outboundMark = PROTECTED_FROM_VPN_MARK.takeIf { tproxyPlan != null },
-                clearOutboundInterfaces = unboundTproxy,
+                runtimeSettings = runtimeSettings,
+                xrayApiEndpoint = xrayApiEndpoint,
+                inbounds = effectiveInbounds,
+                outboundMark = outboundMark,
+                outboundInterface = overrideOutboundInterface,
+                clearOutboundInterfaces = unboundTproxy || overrideOutboundInterface == null,
             )
         ) {
             return null
@@ -351,6 +353,7 @@ internal class XrayConfigWriter(
         xrayApiEndpoint: XrayApiEndpoint,
         inbounds: List<XrayInbound>?,
         outboundMark: Int?,
+        outboundInterface: String?,
         clearOutboundInterfaces: Boolean,
     ): Boolean {
         val override = xrayBinary.readOverrideConfig() ?: return false
@@ -362,6 +365,7 @@ internal class XrayConfigWriter(
                 tunMtu = runtimeSettings.tunMtu,
                 inbounds = inbounds,
                 outboundMark = outboundMark,
+                outboundInterface = outboundInterface,
                 clearOutboundInterfaces = clearOutboundInterfaces,
                 sniffingMode = runtimeSettings.sniffingMode,
             )

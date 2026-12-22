@@ -283,7 +283,8 @@ private fun buildRawProxyOutbound(
     val rawObject = Json.parseToJsonElement(rawJson).jsonObject
     val outbounds = rawObject["outbounds"]?.jsonArray?.mapNotNull { it as? JsonObject }.orEmpty()
     val candidate = outbounds.firstOrNull { outbound ->
-        outbound["tag"]?.jsonPrimitive?.contentOrNull.equals("proxy", ignoreCase = true)
+        outbound["tag"]?.jsonPrimitive?.contentOrNull.equals("proxy", ignoreCase = true) &&
+            outbound["protocol"]?.jsonPrimitive?.contentOrNull?.lowercase() !in NON_PROXY_OUTBOUND_PROTOCOLS
     } ?: outbounds.firstOrNull { outbound ->
         val protocol = outbound["protocol"]?.jsonPrimitive?.contentOrNull?.lowercase()
         protocol !in NON_PROXY_OUTBOUND_PROTOCOLS
