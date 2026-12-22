@@ -5,6 +5,8 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.IDN
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -27,68 +29,118 @@ object DirectSocketDnsResolver {
     private const val SOCKET_TIMEOUT_MS = 1_500
     private const val MAX_UDP_DNS_BYTES = 1_500
     private const val MAX_TCP_DNS_BYTES = 65_535
-    private val FALLBACK_PUBLIC_RESOLVERS = listOf("1.1.1.1", "8.8.8.8")
+    private val FALLBACK_IPV4_RESOLVERS = listOf("1.1.1.1", "8.8.8.8")
+    private val FALLBACK_IPV6_RESOLVERS = listOf("2606:4700:4700::1111", "2001:4860:4860::8888")
+
+    internal data class DnsEndpoint(
+        val address: InetAddress,
+        val port: Int,
+    )
+
+    private sealed interface UdpLookupOutcome {
+        data class Complete(val addresses: List<String>) : UdpLookupOutcome
+        data object Truncated : UdpLookupOutcome
+        data object Failed : UdpLookupOutcome
+    }
 
     fun lookup(
         host: String,
         preferredServers: List<String>,
         port: Int = DEFAULT_DNS_PORT,
         includePublicFallbacks: Boolean = true,
+        allowIpv6: Boolean = true,
     ): List<String> {
-        val normalizedHost = host.trim().trimEnd('.')
-        if (normalizedHost.isEmpty()) return emptyList()
+        val asciiHost = normalizeAsciiHostname(host) ?: return emptyList()
         val servers = buildList {
             preferredServers.forEach { raw ->
                 val trimmed = raw.trim()
                 if (trimmed.isNotEmpty() && !trimmed.contains("://")) add(trimmed)
             }
-            if (includePublicFallbacks) addAll(FALLBACK_PUBLIC_RESOLVERS)
+            if (includePublicFallbacks) {
+                addAll(FALLBACK_IPV4_RESOLVERS)
+                addAll(FALLBACK_IPV6_RESOLVERS)
+            }
         }.distinct()
         if (servers.isEmpty()) return emptyList()
 
         for (server in servers) {
-            val serverAddr = runCatching { InetAddress.getByName(server) }.getOrNull() ?: continue
-            val v4 = queryRecordType(normalizedHost, TYPE_A, serverAddr, port)
-            val v6 = queryRecordType(normalizedHost, TYPE_AAAA, serverAddr, port)
+            val endpoint = parseNumericEndpoint(server, port) ?: continue
+            val v4 = queryRecordType(asciiHost, TYPE_A, endpoint)
+            val v6 = if (allowIpv6) queryRecordType(asciiHost, TYPE_AAAA, endpoint) else emptyList()
             val combined = (v4 + v6).distinct()
             if (combined.isNotEmpty()) return combined
         }
         return emptyList()
     }
 
+    private fun normalizeAsciiHostname(host: String): String? {
+        val candidate = host.trim().trimEnd('.')
+        if (candidate.isEmpty()) return null
+        return runCatching { IDN.toASCII(candidate, IDN.USE_STD3_ASCII_RULES) }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() && it.length <= 253 }
+    }
+
     private fun queryRecordType(
         host: String,
         qtype: Int,
-        serverAddr: InetAddress,
-        port: Int,
+        endpoint: DnsEndpoint,
     ): List<String> {
         val txid = ThreadLocalRandom.current().nextInt(1, 65_536)
         val query = encodeQuery(host, qtype, txid) ?: return emptyList()
-        val udpReply = exchangeUdp(query, serverAddr, port)
-        if (udpReply != null) {
-            val truncated = udpReply.size >= 4 && (udpReply[2].toInt() and 0x02) != 0
-            if (!truncated) {
-                return decodeAnswers(udpReply, txid, qtype)
+        return when (val udp = exchangeUdp(query, txid, qtype, endpoint)) {
+            is UdpLookupOutcome.Complete -> udp.addresses
+
+            UdpLookupOutcome.Failed -> emptyList()
+
+            UdpLookupOutcome.Truncated -> {
+                val tcpReply = exchangeTcp(query, endpoint) ?: return emptyList()
+                decodeAnswers(tcpReply, txid, qtype)
             }
         }
-        val tcpReply = exchangeTcp(query, serverAddr, port) ?: return emptyList()
-        return decodeAnswers(tcpReply, txid, qtype)
     }
 
-    private fun exchangeUdp(query: ByteArray, serverAddr: InetAddress, port: Int): ByteArray? = runCatching {
+    private fun exchangeUdp(
+        query: ByteArray,
+        expectedTxid: Int,
+        expectedType: Int,
+        endpoint: DnsEndpoint,
+    ): UdpLookupOutcome = runCatching {
         DatagramSocket().use { socket ->
-            socket.soTimeout = SOCKET_TIMEOUT_MS
-            socket.send(DatagramPacket(query, query.size, serverAddr, port))
+            socket.connect(endpoint.address, endpoint.port)
+            val deadlineNanos = System.nanoTime() + SOCKET_TIMEOUT_MS * 1_000_000L
+            socket.send(DatagramPacket(query, query.size))
             val buffer = ByteArray(MAX_UDP_DNS_BYTES)
-            val packet = DatagramPacket(buffer, buffer.size)
-            socket.receive(packet)
-            buffer.copyOf(packet.length)
+            var outcome: UdpLookupOutcome? = null
+            while (outcome == null) {
+                val remainingMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).toInt()
+                if (remainingMs <= 0) {
+                    outcome = UdpLookupOutcome.Failed
+                } else {
+                    socket.soTimeout = remainingMs
+                    val packet = DatagramPacket(buffer, buffer.size)
+                    socket.receive(packet)
+                    if (packet.length >= 12) {
+                        val reply = buffer.copyOf(packet.length)
+                        val matchingResponse = u16(reply, 0) == expectedTxid && (reply[2].toInt() and 0x80) != 0
+                        if (matchingResponse) {
+                            val truncated = (reply[2].toInt() and 0x02) != 0
+                            outcome = if (truncated) {
+                                UdpLookupOutcome.Truncated
+                            } else {
+                                UdpLookupOutcome.Complete(decodeAnswers(reply, expectedTxid, expectedType))
+                            }
+                        }
+                    }
+                }
+            }
+            outcome
         }
-    }.getOrNull()
+    }.getOrDefault(UdpLookupOutcome.Failed)
 
-    private fun exchangeTcp(query: ByteArray, serverAddr: InetAddress, port: Int): ByteArray? = runCatching {
+    private fun exchangeTcp(query: ByteArray, endpoint: DnsEndpoint): ByteArray? = runCatching {
         Socket().use { socket ->
-            socket.connect(InetSocketAddress(serverAddr, port), SOCKET_TIMEOUT_MS)
+            socket.connect(InetSocketAddress(endpoint.address, endpoint.port), SOCKET_TIMEOUT_MS)
             socket.soTimeout = SOCKET_TIMEOUT_MS
             val out = DataOutputStream(socket.getOutputStream())
             out.writeShort(query.size)
@@ -102,6 +154,70 @@ object DirectSocketDnsResolver {
             reply
         }
     }.getOrNull()
+
+    /**
+     * Parses numeric IPv4 (`1.1.1.1`, `1.1.1.1:5353`) and IPv6 (`2606:4700:4700::1111`,
+     * `[2606:4700:4700::1111]:5353`, `fe80::1%wlan0`) endpoints without invoking DNS lookups on
+     * hostnames (which would call `netd` while `MXKS` holds `UID 0` locked down).
+     */
+    internal fun parseNumericEndpoint(raw: String, defaultPort: Int): DnsEndpoint? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val hostPart: String
+        val resolvedPort: Int
+        when {
+            trimmed.startsWith('[') -> {
+                val closeIdx = trimmed.indexOf(']')
+                if (closeIdx <= 1) return null
+                hostPart = trimmed.substring(1, closeIdx)
+                val rest = trimmed.substring(closeIdx + 1)
+                resolvedPort = when {
+                    rest.isEmpty() -> defaultPort
+                    rest.startsWith(':') -> rest.substring(1).toIntOrNull()?.takeIf { it in 1..65_535 } ?: return null
+                    else -> return null
+                }
+            }
+
+            trimmed.count { it == ':' } == 1 -> {
+                val candidateHost = trimmed.substringBefore(':')
+                val candidatePort = trimmed.substringAfter(':').toIntOrNull()
+                if (parseIpv4Bytes(candidateHost) != null && candidatePort != null && candidatePort in 1..65_535) {
+                    hostPart = candidateHost
+                    resolvedPort = candidatePort
+                } else {
+                    return null
+                }
+            }
+
+            else -> {
+                hostPart = trimmed
+                resolvedPort = defaultPort
+            }
+        }
+        val v4Bytes = parseIpv4Bytes(hostPart)
+        if (v4Bytes != null) {
+            return DnsEndpoint(InetAddress.getByAddress(v4Bytes), resolvedPort)
+        }
+        if (':' !in hostPart) return null
+        val bareV6 = hostPart.substringBefore('%')
+        if (!IPV6_HEX_CHARS.matches(bareV6)) return null
+        val address = runCatching { InetAddress.getByName(hostPart) }.getOrNull() as? Inet6Address ?: return null
+        return DnsEndpoint(address, resolvedPort)
+    }
+
+    private fun parseIpv4Bytes(host: String): ByteArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val out = ByteArray(4)
+        for (i in 0..3) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3 || part.any { it !in '0'..'9' }) return null
+            val n = part.toIntOrNull() ?: return null
+            if (n !in 0..255) return null
+            out[i] = n.toByte()
+        }
+        return out
+    }
 
     internal fun encodeQuery(host: String, qtype: Int, txid: Int): ByteArray? {
         val labels = host.split('.')
@@ -179,4 +295,6 @@ object DirectSocketDnsResolver {
     }
 
     private fun u16(bytes: ByteArray, index: Int): Int = ((bytes[index].toInt() and 0xff) shl 8) or (bytes[index + 1].toInt() and 0xff)
+
+    private val IPV6_HEX_CHARS = Regex("[0-9A-Fa-f:.]+")
 }

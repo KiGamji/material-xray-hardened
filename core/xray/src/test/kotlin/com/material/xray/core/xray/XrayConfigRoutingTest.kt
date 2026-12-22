@@ -256,15 +256,18 @@ class XrayConfigRoutingTest {
         assertEquals(listOf("tun-in", "app-in-rules"), rules[3].array("inboundTag"))
         assertEquals(listOf("10.10.14.2"), rules[3].array("ip"))
         assertEquals("block", rules[3].getValue("outboundTag").jsonPrimitive.content)
-        assertEquals("default-dns", rules[4].array("inboundTag").single())
+        assertEquals(listOf("tun-in", "app-in-rules"), rules[4].array("inboundTag"))
+        assertEquals("853", rules[4].getValue("port").jsonPrimitive.content)
         assertEquals("proxy", rules[4].getValue("outboundTag").jsonPrimitive.content)
-        assertEquals("domestic-dns", rules[5].array("inboundTag").single())
-        assertEquals(LAN_BYPASS_IP_CIDRS, rules[6].array("ip"))
-        assertEquals("geosite:private", rules[7].array("domain").single())
-        assertEquals(listOf("domain:one", "domain:two"), rules[8].array("domain"))
-        assertEquals(listOf("geoip:one"), rules[9].array("ip"))
-        assertEquals("443", rules[10].getValue("port").jsonPrimitive.content)
-        assertEquals(listOf("tcp", "udp"), rules[11].array("protocol"))
+        assertEquals("default-dns", rules[5].array("inboundTag").single())
+        assertEquals("proxy", rules[5].getValue("outboundTag").jsonPrimitive.content)
+        assertEquals("domestic-dns", rules[6].array("inboundTag").single())
+        assertEquals(LAN_BYPASS_IP_CIDRS, rules[7].array("ip"))
+        assertEquals("geosite:private", rules[8].array("domain").single())
+        assertEquals(listOf("domain:one", "domain:two"), rules[9].array("domain"))
+        assertEquals(listOf("geoip:one"), rules[10].array("ip"))
+        assertEquals("443", rules[11].getValue("port").jsonPrimitive.content)
+        assertEquals(listOf("tcp", "udp"), rules[12].array("protocol"))
         assertEquals("app-in-rules", rules.last().array("inboundTag").single())
     }
 
@@ -324,16 +327,29 @@ class XrayConfigRoutingTest {
     }
 
     @Test
-    fun `managed DNS rules never emit a direct DNS over TLS port 853 bypass`() {
+    fun `managed DNS rules pin port 853 ahead of LAN and direct rules and block it under FakeDNS`() {
         val routing = buildRouting(
-            routingRules = emptyList(),
+            routingRules = listOf(RoutingRule(id = "ru-direct", name = "Direct", outboundTag = "direct", ips = listOf("77.88.8.8"))),
             appProxyRoutes = listOf(
                 appProxyRoute(inboundTag = "app-in-forced-7", outboundTag = "app-proxy-forced-7", applyRoutingRules = false),
             ),
+            bypassLan = true,
+            defaultRouteTarget = XrayRouteTarget.Outbound("direct"),
             dataInboundTags = listOf("tun-in", "app-in-forced-7"),
         )
         val rules = routing.getValue("rules").jsonArray.map { it.jsonObject }
-        assertTrue(rules.none { it["port"]?.jsonPrimitive?.content == "853" })
+        val dotIndex = rules.indexOfFirst { it["port"]?.jsonPrimitive?.content == "853" }
+        val lanIndex = rules.indexOfFirst { it.array("ip") == LAN_BYPASS_IP_CIDRS }
+        assertTrue(dotIndex in 0 until lanIndex)
+        assertEquals("proxy", rules[dotIndex].getValue("outboundTag").jsonPrimitive.content)
+        assertEquals(listOf("tun-in"), rules[dotIndex].array("inboundTag"))
+
+        val fakeDnsRules = buildRouting(
+            routingRules = emptyList(),
+            fakeDnsEnabled = true,
+        ).getValue("rules").jsonArray.map { it.jsonObject }
+        val fakeDnsDotRule = fakeDnsRules.single { it["port"]?.jsonPrimitive?.content == "853" }
+        assertEquals("block", fakeDnsDotRule.getValue("outboundTag").jsonPrimitive.content)
     }
 
     @Test

@@ -229,6 +229,7 @@ internal fun buildRouting(
                     hasSystemServers = hasSystemServers,
                     hasDomesticDomains = hasDomesticDomains,
                     hasDomesticServers = hasDomesticServers,
+                    fakeDnsEnabled = fakeDnsEnabled,
                 )
             }
             if (fakeDnsEnabled) {
@@ -280,7 +281,16 @@ private fun JsonArrayBuilder.addManagedDnsRules(
     hasSystemServers: Boolean,
     hasDomesticDomains: Boolean,
     hasDomesticServers: Boolean,
+    fakeDnsEnabled: Boolean,
 ) {
+    if (interceptedDnsInboundTags.isNotEmpty()) {
+        val privateDnsTarget = when {
+            fakeDnsEnabled -> XrayRouteTarget.Outbound("block")
+            defaultRouteTarget == XrayRouteTarget.Outbound("direct") -> XrayRouteTarget.Outbound("proxy")
+            else -> defaultRouteTarget
+        }
+        add(privateDnsRoutingRule(interceptedDnsInboundTags, privateDnsTarget))
+    }
     if (otherVpnDns?.serversFor(allowIpv6)?.isNotEmpty() == true) add(otherVpnDnsRoutingRule())
     // These two rules address the tags buildDns emits, so they have to be decided from the
     // same resolved lists. A stored list that IPv6 filtering empties leaves no tag to route.
@@ -324,6 +334,21 @@ private fun dnsRoutingRule(dataInboundTags: List<String>) = buildJsonObject {
     )
     put("port", "53")
     put("outboundTag", "dns-out")
+}
+
+private fun privateDnsRoutingRule(dataInboundTags: List<String>, target: XrayRouteTarget) = buildJsonObject {
+    put("type", "field")
+    put(
+        "inboundTag",
+        buildJsonArray {
+            dataInboundTags.forEach { add(it) }
+        },
+    )
+    put("port", "853")
+    when (target) {
+        is XrayRouteTarget.Outbound -> put("outboundTag", target.tag)
+        is XrayRouteTarget.Balancer -> put("balancerTag", target.tag)
+    }
 }
 
 private fun syntheticDnsPeerBlockRule(matcher: Map<String, JsonElement>, address: String) = buildJsonObject {

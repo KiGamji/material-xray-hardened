@@ -1,5 +1,6 @@
 package com.material.xray.core.xray
 
+import com.material.xray.core.common.io.AtomicFile
 import com.material.xray.core.model.HTTP_HOST_TRANSPORTS
 import com.material.xray.core.model.NON_PROXY_OUTBOUND_PROTOCOLS
 import com.material.xray.core.model.Protocol
@@ -152,36 +153,45 @@ class ServerAddressResolver(
     }
 
     private suspend fun resolveHost(host: String, allowIpv6: Boolean): List<String> {
+        val lookupHost = endpointHostname(host) ?: host.trim().trimEnd('.')
         val now = nanoTime()
-        val cacheKey = "${platformDns.activeNetworkHandle()}:$host"
+        val cacheKey = "${platformDns.activeNetworkHandle()}:$allowIpv6:$lookupHost"
         val cached = successfulLookups[cacheKey]?.takeIf { now - it.createdAtNanos < CACHE_TTL_NANOS }
-        val candidates = cached?.addresses ?: (hostLookup?.invoke(host) ?: systemLookup(host)).also { addresses ->
-            if (addresses.isNotEmpty()) {
-                successfulLookups[cacheKey] = CachedLookup(addresses, now)
-                if (lastKnownAddresses.put(host, addresses) != addresses) writeLastKnownAddresses()
+        val candidates = cached?.addresses ?: (hostLookup?.invoke(lookupHost) ?: systemLookup(lookupHost, allowIpv6))
+            .distinct()
+            .filter { allowIpv6 || !isIpv6Address(it) }
+            .also { usable ->
+                if (usable.isNotEmpty()) {
+                    successfulLookups[cacheKey] = CachedLookup(usable, now)
+                    val mergedKnown = (usable + lastKnownAddresses[host].orEmpty()).distinct()
+                    if (lastKnownAddresses.put(host, mergedKnown) != mergedKnown) writeLastKnownAddresses()
+                }
             }
-        }.ifEmpty {
-            // When another app's VPN covers this app, Android sends its lookups to that VPN's
-            // resolver, and the TPROXY guard holds the VPN's own traffic while MXray reconnects. A
-            // reconnect always follows a successful lookup, so the answer it got is reused. It is kept
-            // on disk because a restored connection starts in a new process behind the same rules.
-            lastKnownAddresses[host].orEmpty()
-        }
-        return candidates.distinct().filter { allowIpv6 || !isIpv6Address(it) }
+            .ifEmpty {
+                // When another app's VPN covers this app, Android sends its lookups to that VPN's
+                // resolver, and the TPROXY guard holds the VPN's own traffic while MXray reconnects. A
+                // reconnect always follows a successful lookup, so the answer it got is reused. It is kept
+                // on disk because a restored connection starts in a new process behind the same rules.
+                lastKnownAddresses[host].orEmpty().distinct().filter { allowIpv6 || !isIpv6Address(it) }
+            }
+        return candidates
     }
 
     private fun readLastKnownAddresses(): Map<String, List<String>> = runCatching {
-        lastKnownFile?.takeIf(File::exists)?.let { Json.decodeFromString<Map<String, List<String>>>(it.readText()) }
+        val atomic = lastKnownFile?.let(::AtomicFile) ?: return emptyMap()
+        if (!atomic.exists()) return emptyMap()
+        val raw = atomic.openRead().bufferedReader().use { it.readText() }
+        Json.decodeFromString<Map<String, List<String>>>(raw)
     }.getOrNull().orEmpty()
 
     @Synchronized
     private fun writeLastKnownAddresses() {
         val file = lastKnownFile ?: return
         // A whole-file swap, so a crash mid-write leaves the previous copy rather than a torn one.
-        runCatching {
-            val temporary = File(file.path + ".tmp")
-            temporary.writeText(Json.encodeToString(lastKnownAddresses.toMap()))
-            check(temporary.renameTo(file))
+        try {
+            AtomicFile(file).writeBytes(Json.encodeToString(lastKnownAddresses.toMap()).encodeToByteArray())
+        } catch (_: java.io.IOException) {
+        } catch (_: SecurityException) {
         }
     }
 
@@ -191,7 +201,7 @@ class ServerAddressResolver(
     // a stalled query be abandoned after RESOLVE_TIMEOUT_MS; the blocking Dns.SYSTEM lookup is only
     // a fallback when the platform has no resolver (below Android 10, off Android) or throws a
     // framework error.
-    private suspend fun systemLookup(host: String): List<String> = dnsLookupWithFallback(
+    private suspend fun systemLookup(host: String, allowIpv6: Boolean): List<String> = dnsLookupWithFallback(
         primaryLookup = {
             try {
                 withTimeout(RESOLVE_TIMEOUT_MS) { platformDns.query(host) }
@@ -200,9 +210,9 @@ class ServerAddressResolver(
             }
         },
         fallbackLookup = { resolveWithOkHttpDns(host) },
-    ).ifEmpty {
+    ).filter { allowIpv6 || !isIpv6Address(it) }.ifEmpty {
         val servers = directDnsServers?.invoke() ?: return@ifEmpty emptyList()
-        DirectSocketDnsResolver.lookup(host, servers)
+        DirectSocketDnsResolver.lookup(host, servers, allowIpv6 = allowIpv6)
     }
 
     /** Names the original host where TLS or the transport would otherwise fall back to a pinned address. */

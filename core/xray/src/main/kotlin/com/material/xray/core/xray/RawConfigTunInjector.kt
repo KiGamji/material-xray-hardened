@@ -263,7 +263,15 @@ internal class RawConfigTunInjector(
                         JsonPrimitive(effectiveRoutingDomainStrategy(mergedStrategy, fakeDnsEnabled = true)),
                     )
                 }
-                put("rules", JsonArray(generatedRules.take(insertIndex) + profileRules.map { it.first } + generatedRules.drop(insertIndex) + fallbackRules.map { it.first }))
+                put(
+                    "rules",
+                    JsonArray(
+                        generatedRules.take(insertIndex) +
+                            profileRules.map { it.first } +
+                            generatedRules.drop(insertIndex) +
+                            fallbackRules.map { it.first },
+                    ),
+                )
             },
         )
     }

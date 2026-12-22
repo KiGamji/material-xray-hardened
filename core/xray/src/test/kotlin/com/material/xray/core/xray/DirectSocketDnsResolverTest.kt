@@ -66,6 +66,36 @@ class DirectSocketDnsResolverTest {
         }
     }
 
+    @Test
+    fun `skips AAAA when allowIpv6 is false and supports IDN and explicit port literals without netd`() {
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val seenQtypes = mutableListOf<Int>()
+        DatagramSocket(0, loopback).use { udpServer ->
+            val port = udpServer.localPort
+            val udpThread = thread(isDaemon = true) {
+                val buf = ByteArray(512)
+                val pkt = DatagramPacket(buf, buf.size)
+                udpServer.receive(pkt)
+                val query = buf.copyOf(pkt.length)
+                val qtype = extractQtype(query)
+                seenQtypes += qtype
+                val reply = buildDnsAnswer(query, qtype = 1, rdata = InetAddress.getByName("198.51.100.55").address)
+                udpServer.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
+            }
+
+            val resolved = DirectSocketDnsResolver.lookup(
+                host = "прокси.пример.рф",
+                preferredServers = listOf("not-a-numeric-host.invalid", "127.0.0.1:$port"),
+                includePublicFallbacks = false,
+                allowIpv6 = false,
+            )
+
+            udpThread.join(2_000)
+            assertEquals(listOf("198.51.100.55"), resolved)
+            assertEquals(listOf(1), seenQtypes)
+        }
+    }
+
     private fun extractQtype(query: ByteArray): Int {
         var pos = 12
         while (pos < query.size && query[pos].toInt() != 0) {

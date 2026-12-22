@@ -24,9 +24,11 @@ data class InstalledXrayCore(
  * directory holds the executable, named like the bundled one so a root shell's `pidof` still finds
  * it, and a manifest describing it. A directory without a readable manifest is not a core.
  */
-class XrayCoreStore(paths: XrayPaths) {
-    private val coresDir = File(paths.filesDir, CORES_DIR)
-    private val selectionFile = File(coresDir, SELECTION_FILE)
+class XrayCoreStore(private val paths: XrayPaths) {
+    private val coresDir: File
+        get() = File(paths.filesDir, CORES_DIR)
+    private val selectionFile: File
+        get() = File(coresDir, SELECTION_FILE)
 
     fun installed(): List<InstalledXrayCore> = coresDir.listFiles()
         .orEmpty()

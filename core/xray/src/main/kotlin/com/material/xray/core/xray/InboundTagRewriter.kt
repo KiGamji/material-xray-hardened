@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 private val GENERAL_TRAFFIC_INBOUND_PROTOCOLS = setOf("tun", "socks", "http", "mixed")
+private val TRANSPARENT_INBOUND_PROTOCOLS = setOf("dokodemo-door", "tunnel")
 private val NON_TUNNEL_INBOUND_TAGS = setOf(
     "api",
     XRAY_DNS_PROXY_INBOUND_TAG,
@@ -39,11 +40,14 @@ private fun isGeneralTrafficInbound(inbound: JsonObject): Boolean {
     if (tag.contains("dns", ignoreCase = true)) return false
     val protocol = (inbound["protocol"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase() ?: return false
     if (protocol in GENERAL_TRAFFIC_INBOUND_PROTOCOLS) return true
-    if (protocol != "dokodemo-door") return false
+    if (protocol !in TRANSPARENT_INBOUND_PROTOCOLS) return false
     val port = (inbound["port"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
     if (port == 53) return false
     val sockopt = ((inbound["streamSettings"] as? JsonObject)?.get("sockopt") as? JsonObject)
-    return sockopt?.get("tproxy") != null
+    val followRedirect = ((inbound["settings"] as? JsonObject)?.get("followRedirect") as? JsonPrimitive)
+        ?.contentOrNull
+        ?.equals("true", ignoreCase = true) == true
+    return sockopt?.get("tproxy") != null || followRedirect
 }
 
 /** Rewrites any [replacedTags] in this rule's `inboundTag` field onto [dataInboundTags]. */

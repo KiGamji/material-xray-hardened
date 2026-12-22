@@ -198,7 +198,7 @@ internal fun buildDirectOutbound(fwmark: Int, physicalInterface: String?, allowI
 internal fun buildDnsOutbound(fwmark: Int, physicalInterface: String?, allowIpv6: Boolean = false) = buildJsonObject {
     put("tag", "dns-out")
     put("protocol", "dns")
-    put("settings", buildJsonObject {})
+    put("settings", buildJsonObject { put("nonIPQuery", "reject") })
     put("streamSettings", buildJsonObject { put("sockopt", buildSockopt(fwmark, physicalInterface, allowIpv6)) })
 }
 

@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
@@ -322,33 +323,83 @@ class ConfigGenerator {
         clearInterfaces: Boolean,
     ): JsonArray = buildJsonArray {
         outbounds.forEach { outbound ->
-            val outboundObject = outbound as? JsonObject
-            val protocol = (outboundObject?.get("protocol") as? JsonPrimitive)?.let { it.content }?.lowercase()
-            val nonDialing = protocol == "blackhole" || protocol == "loopback"
-            val streamSettings = outboundObject?.get("streamSettings") as? JsonObject
-            val sockopt = streamSettings?.get("sockopt") as? JsonObject
-            val addsSettings = !nonDialing && ((mark != null && mark > 0) || outboundInterface != null)
-            val removesSettings = (mark == 0 && sockopt?.containsKey("mark") == true) ||
-                ((clearInterfaces || outboundInterface != null) && sockopt?.containsKey("interface") == true)
-            if (outboundObject == null || (!addsSettings && !removesSettings)) {
-                add(outbound)
-            } else {
-                val patchedSockopt = sockopt.orEmpty().toMutableMap().apply {
-                    when {
-                        mark != null && mark > 0 && !nonDialing -> put("mark", JsonPrimitive(mark))
-                        mark == 0 -> remove("mark")
-                    }
-                    when {
-                        outboundInterface != null && !nonDialing -> put("interface", JsonPrimitive(outboundInterface))
-                        clearInterfaces -> remove("interface")
-                    }
-                }
-                val patchedStream = streamSettings.orEmpty().toMutableMap().apply {
-                    put("sockopt", JsonObject(patchedSockopt))
-                }
-                add(JsonObject(outboundObject.toMutableMap().apply { put("streamSettings", JsonObject(patchedStream)) }))
-            }
+            add((outbound as? JsonObject)?.let { patchOutboundSockopt(it, mark, outboundInterface, clearInterfaces) } ?: outbound)
         }
+    }
+
+    private fun patchOutboundSockopt(
+        outboundObject: JsonObject,
+        mark: Int?,
+        outboundInterface: String?,
+        clearInterfaces: Boolean,
+    ): JsonObject {
+        val tag = (outboundObject["tag"] as? JsonPrimitive)?.contentOrNull
+        val protocol = (outboundObject["protocol"] as? JsonPrimitive)?.contentOrNull?.lowercase()
+        val nonDialing = protocol == "blackhole" || protocol == "block" || protocol == "loopback"
+        val preservesOtherVpnMark = tag == OTHER_VPN_OUTBOUND_TAG && (mark != null && mark > 0)
+        val streamSettings = outboundObject["streamSettings"] as? JsonObject
+        val sockopt = streamSettings?.get("sockopt") as? JsonObject
+        val isChained = sockopt?.get("dialerProxy") != null
+        val effectiveInterface = outboundInterface?.takeUnless { isChained || tag == OTHER_VPN_OUTBOUND_TAG }
+        val patchedSockopt = sockopt.orEmpty().toMutableMap()
+        applyMarkPatch(patchedSockopt, mark, nonDialing, preservesOtherVpnMark)
+        applyInterfacePatch(patchedSockopt, effectiveInterface, nonDialing, clearInterfaces || isChained)
+        if (patchedSockopt == sockopt.orEmpty()) return outboundObject
+        val patchedStream = streamSettings.orEmpty().toMutableMap().apply {
+            put("sockopt", JsonObject(patchedSockopt))
+        }
+        return JsonObject(outboundObject.toMutableMap().apply { put("streamSettings", JsonObject(patchedStream)) })
+    }
+
+    private fun applyMarkPatch(
+        sockopt: MutableMap<String, kotlinx.serialization.json.JsonElement>,
+        mark: Int?,
+        nonDialing: Boolean,
+        preservesOtherVpnMark: Boolean,
+    ) {
+        val canSetMark = !nonDialing && !preservesOtherVpnMark
+        if (mark == 0) {
+            sockopt.remove("mark")
+        } else if (mark != null && mark > 0 && canSetMark) {
+            sockopt["mark"] = JsonPrimitive(mark)
+        }
+    }
+
+    private fun applyInterfacePatch(
+        sockopt: MutableMap<String, kotlinx.serialization.json.JsonElement>,
+        effectiveInterface: String?,
+        nonDialing: Boolean,
+        removeExisting: Boolean,
+    ) {
+        if (effectiveInterface != null && !nonDialing) {
+            sockopt["interface"] = JsonPrimitive(effectiveInterface)
+        } else if (removeExisting) {
+            sockopt.remove("interface")
+        }
+    }
+
+    /**
+     * Extracts FakeDNS IPv4 and optional IPv6 CIDR pools declared in a hand-edited override config,
+     * or returns null when the override does not enable FakeDNS.
+     */
+    fun extractOverrideFakeDnsPools(
+        configJson: String,
+        fallbackIpv4Pool: String = FakeDnsSettings.DEFAULT_IPV4_POOL,
+        fallbackIpv6Pool: String = FakeDnsSettings.DEFAULT_IPV6_POOL,
+    ): Pair<String, String?>? {
+        val root = runCatching { json.parseToJsonElement(configJson) as? JsonObject }.getOrNull() ?: return null
+        val fakeDnsElement = root["fakedns"] ?: return null
+        val entries = when (fakeDnsElement) {
+            is JsonArray -> fakeDnsElement.mapNotNull { it as? JsonObject }
+            is JsonObject -> listOf(fakeDnsElement)
+            else -> return null
+        }
+        val pools = entries.mapNotNull { (it["ipPool"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+        val ipv4 = pools.firstOrNull { ':' !in it }?.let(FakeDnsSettings::normalizeIpv4Pool)
+            ?: FakeDnsSettings.normalizeIpv4Pool(fallbackIpv4Pool)
+        val ipv6 = pools.firstOrNull { ':' in it }?.let(FakeDnsSettings::normalizeIpv6Pool)
+            ?: fallbackIpv6Pool.takeIf { entries.isEmpty() }?.let(FakeDnsSettings::normalizeIpv6Pool)
+        return ipv4 to ipv6
     }
 
     /** Whether a raw profile's own DNS replaces the generated one, which leaves another VPN's zone out. */

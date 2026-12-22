@@ -13,7 +13,8 @@ import java.util.concurrent.TimeUnit
 class XrayBinary(
     private val paths: XrayPaths,
 ) {
-    private val binaryDir = File(paths.filesDir, "bin")
+    private val binaryDir: File
+        get() = File(paths.filesDir, "bin")
     private val cores = XrayCoreStore(paths)
 
     /** The core's own file, which a root shell executes directly. */
