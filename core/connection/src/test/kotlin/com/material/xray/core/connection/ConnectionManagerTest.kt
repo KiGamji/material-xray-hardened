@@ -1708,6 +1708,7 @@ class ConnectionManagerTest {
         override suspend fun replacePhysicalBypassRoute(
             bypassTable: Int,
             physicalRoute: TunManager.PhysicalRoute,
+            allowIpv6: Boolean,
         ): TunManager.RoutingResult = routingResult
     }
 

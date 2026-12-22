@@ -17,6 +17,7 @@ import com.material.xray.core.model.XrayRuntimeSettings
 import com.material.xray.core.telemetry.ConnectionTelemetryStep
 import com.material.xray.core.xray.ConfigGenerator
 import com.material.xray.core.xray.CoreExit
+import com.material.xray.core.xray.PROTECTED_FROM_VPN_MARK
 import com.material.xray.core.xray.XrayApiEndpoint
 import com.material.xray.core.xray.XrayState
 import com.material.xray.core.xray.XraySysStats
@@ -187,11 +188,13 @@ class ConnectionManager(
                     )
                 },
             )
+            val overrideFakeDnsPools = xrayBinary.readOverrideConfig()?.let(configGenerator::extractOverrideFakeDnsPools)
             val dnsProxySetup = prepareRootDnsProxy(
                 managesSystemRouting = managesSystemRouting,
                 server = xrayServer,
                 runtimeSettings = effectiveRuntimeSettings,
                 appRoutingPlan = appRoutingPlan,
+                overrideFakeDnsPools = overrideFakeDnsPools,
             )
             val resolvedRuntimeSettings = if (dnsProxySetup is RootDnsProxySetup.FallbackToOverride) {
                 effectiveRuntimeSettings.copy(sniffingMode = SniffingMode.Override)
@@ -199,8 +202,10 @@ class ConnectionManager(
                 effectiveRuntimeSettings
             }
             val dnsProxyActive = dnsProxySetup is RootDnsProxySetup.Started
-            val activeFakeDnsIpv4 = resolvedRuntimeSettings.fakeDnsIpv4Pool.takeIf { dnsProxyActive }
-            val activeFakeDnsIpv6 = resolvedRuntimeSettings.fakeDnsIpv6Pool.takeIf { dnsProxyActive && resolvedRuntimeSettings.allowIpv6 }
+            val effectiveFakeDnsIpv4 = overrideFakeDnsPools?.first ?: resolvedRuntimeSettings.fakeDnsIpv4Pool
+            val effectiveFakeDnsIpv6 = overrideFakeDnsPools?.second ?: resolvedRuntimeSettings.fakeDnsIpv6Pool
+            val activeFakeDnsIpv4 = effectiveFakeDnsIpv4.takeIf { dnsProxyActive }
+            val activeFakeDnsIpv6 = effectiveFakeDnsIpv6.takeIf { dnsProxyActive && resolvedRuntimeSettings.allowIpv6 }
             val tproxyPreparation = prepareTproxyPlan(
                 rootBackend = rootBackend,
                 appRoutingPlan = appRoutingPlan,
@@ -220,7 +225,8 @@ class ConnectionManager(
                         rootDnsProxy.stop(dnsProxySetup.pid)
                         null
                     } else {
-                        val standDownActive = tproxyPlan?.runtimeState?.let { state ->
+                        val tproxyState = tproxyPlan?.runtimeState
+                        val standDownActive = tproxyState?.let { state ->
                             state.standDownRoutes.any { ':' !in it } && state.standDownCoversUidZero
                         } == true
                         ActiveRootDnsProxy(
@@ -229,6 +235,10 @@ class ConnectionManager(
                             activePolicy = dnsProxySetup.inactivePolicy.copy(
                                 active = !standDownActive,
                                 port = allocatedPort,
+                                profileIds = tproxyState?.effectiveDnsProxyProfileIds(dnsProxySetup.inactivePolicy.profileIds)
+                                    ?: dnsProxySetup.inactivePolicy.profileIds,
+                                bypassUids = tproxyState?.effectiveDnsProxyBypassUids(dnsProxySetup.inactivePolicy.bypassUids)
+                                    ?: dnsProxySetup.inactivePolicy.bypassUids,
                                 blockWhileInactive = false,
                             ),
                         )
@@ -284,6 +294,13 @@ class ConnectionManager(
             )
             if (!prepareTproxyInterception(setup)) return
             if (!armSessionKillSwitch(setup, activeTunnel = false)) return
+            if (setup.rootBackend == RootConnectionBackend.Tproxy && tunTransitionGuardTable != null) {
+                val oldTunGuardTable = tunTransitionGuardTable
+                if (oldTunGuardTable != null) {
+                    tunGateway.removeTransitionGuard(oldTunGuardTable, removeFirewallGuards = true)
+                    tunTransitionGuardTable = null
+                }
+            }
 
             val generatedConfig = configWriter.write(
                 xrayServer = xrayServer,
@@ -461,14 +478,16 @@ class ConnectionManager(
         server: ServerConfig,
         runtimeSettings: XrayRuntimeSettings,
         appRoutingPlan: AppRoutingPlan,
+        overrideFakeDnsPools: Pair<String, String?>? = null,
     ): RootDnsProxySetup {
-        if (!managesSystemRouting || !runtimeSettings.deviceTunnel || runtimeSettings.sniffingMode != SniffingMode.FakeDns) {
-            return RootDnsProxySetup.NotRequested
+        val hasOverride = xrayBinary.readOverrideConfig() != null
+        val wantsFakeDns = if (hasOverride) {
+            overrideFakeDnsPools != null
+        } else {
+            runtimeSettings.sniffingMode == SniffingMode.FakeDns &&
+                !configGenerator.usesProfileDns(server, runtimeSettings.preferProfileDns)
         }
-        if (configGenerator.usesProfileDns(server, runtimeSettings.preferProfileDns)) {
-            return RootDnsProxySetup.NotRequested
-        }
-        if (xrayBinary.readOverrideConfig() != null) {
+        if (!managesSystemRouting || !runtimeSettings.deviceTunnel || !wantsFakeDns) {
             return RootDnsProxySetup.NotRequested
         }
         if (!rootDnsProxy.ensureAccess()) {
@@ -578,6 +597,16 @@ class ConnectionManager(
 
     private suspend fun prepareVpnServiceRuntime(): Boolean {
         log.append(LogSource.APP, "Using Android VpnService")
+        val hasResidualRootState = lastKillSwitchPolicy != null ||
+            transitionGuardInstalled ||
+            stateStore.read()?.let { it.physicalInterface != VPN_SERVICE_INTERFACE_LABEL } == true
+        if (hasResidualRootState) {
+            cleanup.ensureCleanState(preserveTproxyGuard = false, preserveKillSwitch = false)
+            lastKillSwitchPolicy = null
+            transitionGuardInstalled = false
+            tunTransitionGuardTable = null
+            preserveGuardOnFailure = false
+        }
         cleanOrphanedVpnServiceRuntime()
         userProcessSupervisor.stop()
         return true
@@ -1307,16 +1336,21 @@ class ConnectionManager(
         runtimeSettings: XrayRuntimeSettings,
     ): PhysicalRouteUpdateResult {
         val persistedState = stateStore.read()
-        if (persistedState?.rootConnectionBackend == RootConnectionBackend.Tproxy) {
-            return tproxyRouting.updatePhysicalRoute(connectedState, physicalRoute, runtimeSettings, persistedState)
+        val result = if (persistedState?.rootConnectionBackend == RootConnectionBackend.Tproxy) {
+            tproxyRouting.updatePhysicalRoute(connectedState, physicalRoute, runtimeSettings, persistedState)
+        } else {
+            activeRouting.updatePhysicalBypassRoute(
+                connectedState = connectedState,
+                physicalRoute = physicalRoute,
+                tunName = connectedState.tunName,
+                fwmark = runtimeSettings.fwmark,
+                routeTable = runtimeSettings.routeTable,
+            )
         }
-        return activeRouting.updatePhysicalBypassRoute(
-            connectedState = connectedState,
-            physicalRoute = physicalRoute,
-            tunName = connectedState.tunName,
-            fwmark = runtimeSettings.fwmark,
-            routeTable = runtimeSettings.routeTable,
-        )
+        if (result is PhysicalRouteUpdateResult.Applied) {
+            refreshActiveKillSwitch(runtimeSettings)
+        }
+        return result
     }
 
     suspend fun isRootTrafficAvailable(tunAvailable: Boolean): Boolean {
@@ -1389,7 +1423,41 @@ class ConnectionManager(
         )
         configWriter.active = null
         apiClients.replace(endpoint)
+        hydrateRestoredKillSwitchPolicy(state)
         return true
+    }
+
+    private suspend fun hydrateRestoredKillSwitchPolicy(state: XrayState) {
+        val plan = readReconnectRoutingPlan(state.routeTable, "MXKS") ?: return
+        val tproxyState = state.tproxy
+        val dnsProxyActive = state.dnsProxyPid != null
+        val effectiveFwmark = if (state.rootConnectionBackend == RootConnectionBackend.Tproxy) {
+            PROTECTED_FROM_VPN_MARK
+        } else {
+            TunManager.effectiveBypassFwmark(state.fwmark)
+        }
+        lastKillSwitchPolicy = RootKillSwitchPolicy(
+            appUid = environment.appUid,
+            bypassUids = runtimeBypassUids(plan.directUids),
+            forcedProxyUids = plan.forcedProxyUids(),
+            routeProfileIds = plan.routeProfileIds,
+            bypassLan = tproxyState?.bypassLan ?: true,
+            allowIpv6 = state.ipv6Enabled,
+            fakeDnsIpv4Pool = tproxyState?.fakeDnsIpv4Pool,
+            fakeDnsIpv6Pool = tproxyState?.fakeDnsIpv6Pool,
+            activeTunName = state.tunName.takeIf { state.rootConnectionBackend == RootConnectionBackend.Tun },
+            activeTproxyMarkPrefix = tproxyState?.markPrefix,
+            activeTproxyMarkMask = tproxyState?.markMask,
+            activeFwmark = effectiveFwmark,
+            dnsProxyActive = dnsProxyActive,
+            rejectSystemIpv6Dns = tproxyState?.rejectSystemIpv6Dns ?: (!dnsProxyActive && !environment.hasIpv6OnlyNetworkDns()),
+            tunnelTetheredClients = tproxyState?.tetherUpstreamInterface != null || state.tunTetherDynamicLocalAddresses != null,
+            tetherUpstreamInterface = state.physicalInterface,
+            otherVpnRoutes = (tproxyState?.otherVpnRoutes.orEmpty() + tproxyState?.standDownRoutes.orEmpty()).distinct(),
+            otherVpnUidRanges = tproxyState?.otherVpnUidRanges,
+            trackedTproxyConnmarkPrefix = tproxyState?.markPrefix?.takeIf { tproxyState.connmarkTracking },
+            trackedTproxyConnmarkMask = tproxyState?.markMask?.takeIf { tproxyState.connmarkTracking },
+        )
     }
 
     fun setKeepKillSwitchArmed(keepArmed: Boolean) {
@@ -1406,11 +1474,11 @@ class ConnectionManager(
         val policy = RootKillSwitchPolicy(
             appUid = environment.appUid,
             bypassUids = runtimeBypassUids(plan?.directUids ?: previous?.bypassUids.orEmpty()),
-            forcedProxyUids = plan?.explicitSystemProxyUids() ?: previous?.forcedProxyUids.orEmpty(),
+            forcedProxyUids = plan?.forcedProxyUids() ?: previous?.forcedProxyUids.orEmpty(),
             routeProfileIds = plan?.routeProfileIds ?: previous?.routeProfileIds ?: setOf(0),
             bypassLan = bypassLan,
-            trackedTproxyConnmarkPrefix = previous?.activeTproxyMarkPrefix ?: previous?.trackedTproxyConnmarkPrefix,
-            trackedTproxyConnmarkMask = previous?.activeTproxyMarkMask ?: previous?.trackedTproxyConnmarkMask,
+            trackedTproxyConnmarkPrefix = previous?.trackedTproxyConnmarkPrefix,
+            trackedTproxyConnmarkMask = previous?.trackedTproxyConnmarkMask,
         )
         val result = killSwitch.apply(policy)
         if (result.success) {
@@ -1810,10 +1878,15 @@ class ConnectionManager(
         if (!setup.managesSystemRouting) return true
         val tproxyState = setup.tproxyPlan?.runtimeState
         val dnsProxyActive = setup.dnsProxy != null
+        val effectiveFwmark = if (setup.rootBackend == RootConnectionBackend.Tproxy) {
+            PROTECTED_FROM_VPN_MARK
+        } else {
+            TunManager.effectiveBypassFwmark(setup.fwmark)
+        }
         val policy = RootKillSwitchPolicy(
             appUid = environment.appUid,
             bypassUids = runtimeBypassUids(setup.appRoutingPlan.directUids),
-            forcedProxyUids = setup.appRoutingPlan.explicitSystemProxyUids(),
+            forcedProxyUids = setup.appRoutingPlan.forcedProxyUids(),
             routeProfileIds = setup.appRoutingPlan.routeProfileIds,
             bypassLan = setup.runtimeSettings.bypassLan,
             allowIpv6 = setup.runtimeSettings.allowIpv6,
@@ -1822,7 +1895,7 @@ class ConnectionManager(
             activeTunName = setup.tunName.takeIf { activeTunnel && setup.rootBackend == RootConnectionBackend.Tun },
             activeTproxyMarkPrefix = tproxyState?.markPrefix?.takeIf { activeTunnel },
             activeTproxyMarkMask = tproxyState?.markMask?.takeIf { activeTunnel },
-            activeFwmark = setup.fwmark.takeIf { activeTunnel },
+            activeFwmark = effectiveFwmark.takeIf { activeTunnel },
             dnsProxyActive = dnsProxyActive && activeTunnel,
             rejectSystemIpv6Dns = tproxyState?.rejectSystemIpv6Dns ?: (!dnsProxyActive && !environment.hasIpv6OnlyNetworkDns()),
             tunnelTetheredClients = setup.runtimeSettings.tunnelTetheredClients,
@@ -1846,7 +1919,15 @@ class ConnectionManager(
     }
 
     private suspend fun demoteKillSwitchToLockdown() {
-        val current = lastKillSwitchPolicy ?: return
+        val current = lastKillSwitchPolicy
+        if (current == null) {
+            val persisted = stateStore.read()
+            applyRootLockdown(
+                bypassLan = persisted?.tproxy?.bypassLan ?: true,
+                routeTable = persisted?.routeTable ?: DEFAULT_LOCKDOWN_ROUTE_TABLE,
+            )
+            return
+        }
         val locked = current.copy(
             activeTunName = null,
             activeTproxyMarkPrefix = null,
@@ -1854,8 +1935,8 @@ class ConnectionManager(
             activeFwmark = null,
             dnsProxyActive = false,
             otherVpnRoutes = emptyList(),
-            trackedTproxyConnmarkPrefix = current.activeTproxyMarkPrefix ?: current.trackedTproxyConnmarkPrefix,
-            trackedTproxyConnmarkMask = current.activeTproxyMarkMask ?: current.trackedTproxyConnmarkMask,
+            trackedTproxyConnmarkPrefix = current.trackedTproxyConnmarkPrefix,
+            trackedTproxyConnmarkMask = current.trackedTproxyConnmarkMask,
         )
         if (killSwitch.apply(locked).success) {
             lastKillSwitchPolicy = locked
@@ -1865,8 +1946,10 @@ class ConnectionManager(
     private suspend fun refreshActiveKillSwitch(runtimeSettings: XrayRuntimeSettings) {
         if (!isUsingRootRuntime || killSwitch === NoOpRootKillSwitchGateway) return
         val state = stateStore.read() ?: return
-        val includeDefaultSelected = state.rootConnectionBackend != RootConnectionBackend.Tproxy ||
-            !runtimeSettings.usesProxyAsRoutingDefault()
+        val usesProxyDefault = configWriter.active?.server?.let(runtimeSettings::usesProxyAsRoutingDefault)
+            ?: state.usesProxyDefaultRoute
+            ?: ((runtimeSettings.routingFallbackOutbound ?: runtimeSettings.defaultOutbound) == XrayOutbound.Proxy)
+        val includeDefaultSelected = state.rootConnectionBackend != RootConnectionBackend.Tproxy || !usesProxyDefault
         val plan = try {
             appRoutingPlanner.build(
                 baseRouteTable = state.routeTable,
@@ -1884,10 +1967,15 @@ class ConnectionManager(
         }
         val tproxyState = state.tproxy
         val dnsProxyActive = state.dnsProxyPid != null
+        val effectiveFwmark = if (state.rootConnectionBackend == RootConnectionBackend.Tproxy) {
+            PROTECTED_FROM_VPN_MARK
+        } else {
+            TunManager.effectiveBypassFwmark(state.fwmark)
+        }
         val policy = RootKillSwitchPolicy(
             appUid = environment.appUid,
             bypassUids = runtimeBypassUids(plan.directUids),
-            forcedProxyUids = plan.explicitSystemProxyUids(),
+            forcedProxyUids = plan.forcedProxyUids(),
             routeProfileIds = plan.routeProfileIds,
             bypassLan = runtimeSettings.bypassLan,
             allowIpv6 = state.ipv6Enabled,
@@ -1896,7 +1984,7 @@ class ConnectionManager(
             activeTunName = state.tunName.takeIf { state.rootConnectionBackend == RootConnectionBackend.Tun },
             activeTproxyMarkPrefix = tproxyState?.markPrefix,
             activeTproxyMarkMask = tproxyState?.markMask,
-            activeFwmark = state.fwmark,
+            activeFwmark = effectiveFwmark,
             dnsProxyActive = dnsProxyActive,
             rejectSystemIpv6Dns = tproxyState?.rejectSystemIpv6Dns ?: (!dnsProxyActive && !environment.hasIpv6OnlyNetworkDns()),
             tunnelTetheredClients = runtimeSettings.tunnelTetheredClients,

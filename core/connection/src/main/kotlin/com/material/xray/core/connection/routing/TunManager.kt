@@ -10,6 +10,7 @@ import com.material.xray.core.xray.FirewallCommands.IPV4
 import com.material.xray.core.xray.FirewallCommands.IPV6
 import com.material.xray.core.xray.LocalAddressChangeTracker
 import com.material.xray.core.xray.LocalAddresses
+import com.material.xray.core.xray.PROTECTED_FROM_VPN_MARK
 import com.material.xray.core.xray.appTunAddressCidr
 import com.material.xray.core.xray.appTunIpv6AddressCidr
 import com.material.xray.core.xray.shellAnd
@@ -386,6 +387,7 @@ class TunManager internal constructor(
         }
 
         val bypassRoute = physicalBypassRouteCommand(bypassTable, physicalRoute)
+        val effectiveFwmark = effectiveBypassFwmark(fwmark)
         val routeTables = listOf(bypassTable, routeTable, blockTable) + managedAppTables
         if (cleanExistingState) {
             val setupCommands = buildList {
@@ -397,8 +399,12 @@ class TunManager internal constructor(
                     add(TunFirewallRules.systemDnsCleanupCommand())
                 }
                 add(TunFirewallRules.appSourceNatCleanupCommand())
-                add("ip rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
-                add("ip -6 rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
+                add("ip rule del fwmark $effectiveFwmark table $bypassTable prio 10 2>/dev/null || true")
+                add("ip -6 rule del fwmark $effectiveFwmark table $bypassTable prio 10 2>/dev/null || true")
+                if (effectiveFwmark != fwmark) {
+                    add("ip rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
+                    add("ip -6 rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
+                }
                 add(removeManagedRoutingTablesCommand(routeTables, "ip rule"))
                 add(removeManagedRoutingTablesCommand(routeTables, "ip -6 rule"))
                 add(flushRouteTablesCommand(routeTables, "ip route"))
@@ -409,7 +415,7 @@ class TunManager internal constructor(
         }
         val ipv4Setup = buildList {
             add(bypassRoute.removePrefix("ip "))
-            add("rule add fwmark $fwmark table $bypassTable prio 10")
+            add("rule add fwmark $effectiveFwmark table $bypassTable prio 10")
             add("route replace default dev $tunName src ${DEFAULT_TUN_ADDRESS_CIDR.address()} table $routeTable")
             add("route replace unreachable default metric $FALLBACK_UNREACHABLE_METRIC table $routeTable")
             if (effectiveBlockedUids.isNotEmpty()) {
@@ -432,7 +438,7 @@ class TunManager internal constructor(
         )
         val systemDnsCommand = TunFirewallRules.systemDnsFirewallSetupCommand(
             tunName = tunName,
-            fwmark = fwmark,
+            fwmark = effectiveFwmark,
             appUid = appUid,
             bypassedRanges = includedUidRanges(bypassUids - appUid),
             allowIpv6 = allowIpv6,
@@ -443,7 +449,7 @@ class TunManager internal constructor(
             add(ipBatchCommand(ipv4Setup, ipv6 = false))
             add(ipBatchCommand(ipv6Setup, ipv6 = true))
             if (allowIpv6) {
-                add(TunFirewallRules.ipv6BypassSetupCommand(tunName, fwmark, bypassTable, physicalRoute))
+                add(TunFirewallRules.ipv6BypassSetupCommand(tunName, effectiveFwmark, bypassTable, physicalRoute))
             }
             add(systemDnsCommand)
             if (appTunRoutes.isNotEmpty()) {
@@ -535,8 +541,15 @@ class TunManager internal constructor(
     suspend fun replacePhysicalBypassRoute(
         bypassTable: Int,
         physicalRoute: PhysicalRoute,
+        allowIpv6: Boolean = false,
     ): RoutingResult {
-        val command = physicalBypassRouteCommand(bypassTable, physicalRoute)
+        val ipv4Command = physicalBypassRouteCommand(bypassTable, physicalRoute)
+        val command = if (allowIpv6 || (physicalRoute.gateway != null && ':' in physicalRoute.gateway)) {
+            val ipv6Route = ipv6PhysicalBypassRouteCommand(bypassTable, physicalRoute)
+            "$ipv4Command && { $ipv6Route 2>/dev/null || true; }"
+        } else {
+            ipv4Command
+        }
         val result = executeCommand(command)
         return if (result.isSuccess) RoutingResult(success = true) else result.toRoutingError(command)
     }
@@ -564,11 +577,12 @@ class TunManager internal constructor(
         if (!staleGuardCleanup.isSuccess) return staleGuardCleanup.toRoutingError("stale TUN transition guard cleanup")
         val guardResult = installRoutingUpdateGuard(guardTable, routedProfileIds, bypassUids, forcedProxyUids)
         if (!guardResult.success) return guardResult
+        val effectiveFwmark = effectiveBypassFwmark(fwmark)
         val firewallCommand = buildList {
             add(
                 TunFirewallRules.systemDnsFirewallSetupCommand(
                     tunName = null,
-                    fwmark = fwmark,
+                    fwmark = effectiveFwmark,
                     appUid = appUid,
                     bypassedRanges = includedUidRanges(bypassUids - appUid),
                     allowIpv6 = false,
@@ -590,18 +604,25 @@ class TunManager internal constructor(
         return if (fwResult.isSuccess) RoutingResult(success = true) else fwResult.toRoutingError("TUN transition guard setup")
     }
 
-    suspend fun removeTransitionGuard(routeTable: Int): Boolean {
+    suspend fun removeTransitionGuard(
+        routeTable: Int,
+        removeFirewallGuards: Boolean = false,
+    ): Boolean {
         val guardTable = routeTable + UPDATE_GUARD_ROUTE_TABLE_OFFSET
-        val flushCommand = listOf(
-            flushRouteTablesCommand(listOf(guardTable), "ip route"),
-            flushRouteTablesCommand(listOf(guardTable), "ip -6 route"),
-        ).shellAnd()
+        val flushCommand = buildList {
+            add(flushRouteTablesCommand(listOf(guardTable), "ip route"))
+            add(flushRouteTablesCommand(listOf(guardTable), "ip -6 route"))
+            if (removeFirewallGuards) {
+                add(TunFirewallRules.systemDnsCleanupCommand())
+                add(tetherCleanupCommand())
+            }
+        }.shellAnd()
         val command = buildString {
             append(removeGuardRulesByPriorityCommand("ip rule"))
             append(" && ")
             append(removeGuardRulesByPriorityCommand("ip -6 rule"))
-            append(" && v4_remaining=\$(ip rule show table $guardTable) ")
-            append("&& v6_remaining=\$(ip -6 rule show table $guardTable) ")
+            append(" && v4_remaining=\$(ip rule show) ")
+            append("&& v6_remaining=\$(ip -6 rule show) ")
             append("&& remaining=\"\$v4_remaining\n\$v6_remaining\" ")
             append("&& case \"\$remaining\" in *'$GUARD_FWMARK_PRIORITY:'*|*'$UPDATE_GUARD_PRIORITY:'*) false;; *) true;; esac && ")
             append(flushCommand)
@@ -635,15 +656,21 @@ class TunManager internal constructor(
         } else {
             listOf(bypassTable, routeTable, updateGuardTable, blockTable) + appTables
         }
+        val effectiveFwmark = effectiveBypassFwmark(fwmark)
         val commands = buildList {
             add(tetherCleanupCommand(preserveForwardGuard = preserveTransitionGuard))
             if (!preserveTransitionGuard) {
                 add(TunFirewallRules.systemDnsCleanupCommand())
             }
             add(TunFirewallRules.appSourceNatCleanupCommand())
-            add("ip rule del fwmark $fwmark table main prio 10 2>/dev/null || true")
-            add("ip rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
-            add("ip -6 rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
+            add("ip rule del fwmark $effectiveFwmark table main prio 10 2>/dev/null || true")
+            add("ip rule del fwmark $effectiveFwmark table $bypassTable prio 10 2>/dev/null || true")
+            add("ip -6 rule del fwmark $effectiveFwmark table $bypassTable prio 10 2>/dev/null || true")
+            if (effectiveFwmark != fwmark) {
+                add("ip rule del fwmark $fwmark table main prio 10 2>/dev/null || true")
+                add("ip rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
+                add("ip -6 rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
+            }
             add("ip rule del fwmark $routeMark table $routeTable prio 20 2>/dev/null || true")
             add(removeManagedRoutingTablesCommand(routeTables, "ip rule"))
             add(removeManagedRoutingTablesCommand(routeTables, "ip -6 rule"))
@@ -1020,10 +1047,25 @@ class TunManager internal constructor(
     private fun physicalBypassRouteCommand(
         bypassTable: Int,
         physicalRoute: PhysicalRoute,
-    ): String = if (physicalRoute.gateway != null) {
-        "ip route replace default via ${physicalRoute.gateway} dev ${physicalRoute.dev} table $bypassTable"
-    } else {
-        "ip route replace default dev ${physicalRoute.dev} table $bypassTable"
+    ): String {
+        val ipv4Gateway = physicalRoute.gateway?.takeIf { ':' !in it }
+        return if (ipv4Gateway != null) {
+            "ip route replace default via $ipv4Gateway dev ${physicalRoute.dev} table $bypassTable"
+        } else {
+            "ip route replace default dev ${physicalRoute.dev} table $bypassTable"
+        }
+    }
+
+    private fun ipv6PhysicalBypassRouteCommand(
+        bypassTable: Int,
+        physicalRoute: PhysicalRoute,
+    ): String {
+        val ipv6Gateway = physicalRoute.gateway?.takeIf { ':' in it }
+        return if (ipv6Gateway != null) {
+            "ip -6 route replace default via $ipv6Gateway dev ${physicalRoute.ipv6Dev} table $bypassTable"
+        } else {
+            "ip -6 route replace default dev ${physicalRoute.ipv6Dev} table $bypassTable"
+        }
     }
 
     private fun flushRouteTablesCommand(routeTables: List<Int>, routeCommand: String): String = routeTables.distinct()
@@ -1084,8 +1126,12 @@ class TunManager internal constructor(
             append(ipBatchCommand(ipv4Deletion, ipv6 = false, force = true))
             append(" && ")
             append(ipBatchCommand(ipv6Deletion, ipv6 = true, force = true))
-            append(" && v4_remaining=\$(ip rule show table $guardTable) ")
-            append("&& v6_remaining=\$(ip -6 rule show table $guardTable) ")
+            append(" && ")
+            append(removeGuardRulesByPriorityCommand("ip rule"))
+            append(" && ")
+            append(removeGuardRulesByPriorityCommand("ip -6 rule"))
+            append(" && v4_remaining=\$(ip rule show) ")
+            append("&& v6_remaining=\$(ip -6 rule show) ")
             append("&& remaining=\"\$v4_remaining\n\$v6_remaining\" ")
             append("&& case \"\$remaining\" in *'$GUARD_FWMARK_PRIORITY:'*|*'$UPDATE_GUARD_PRIORITY:'*) false;; *) true;; esac && ")
             append(flushCommand)
@@ -1198,6 +1244,19 @@ class TunManager internal constructor(
         private const val TUN_WAIT_ATTEMPTS = 120
         private const val TUN_WAIT_CHUNK_ATTEMPTS = 5
         private const val TUN_WAIT_POLL_INTERVAL_MS = 50L
+        private const val HIGH_ISOLATION_FWMARK_BIT = 0x4000_0000
+
+        /**
+         * Combines the user's low-bit [fwmark] with Android's [PROTECTED_FROM_VPN_MARK] (`0x20000`)
+         * and bit 30 (`0x40000000`, outside Android `Fwmark`'s 21-bit layout and outside our
+         * `0x30000000` policy-routing bits) so Android `fwmarkd` `netId` sockets (`0..65535`) and
+         * `netd` (`0x000fxxxx`) can never collide with Xray's bypass mark at `ip rule prio 10`.
+         */
+        fun effectiveBypassFwmark(fwmark: Int): Int = if (fwmark <= 0) {
+            0
+        } else {
+            HIGH_ISOLATION_FWMARK_BIT or PROTECTED_FROM_VPN_MARK or (fwmark and 0xffff)
+        }
 
         fun appRouteTable(baseRouteTable: Int, index: Int): Int = baseRouteTable + APP_ROUTE_TABLE_OFFSET + index - 1
 

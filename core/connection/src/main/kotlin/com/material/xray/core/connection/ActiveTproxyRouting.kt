@@ -170,6 +170,9 @@ internal class ActiveTproxyRouting(
                 includeDefaultSelectedRoute = shouldIncludeDefaultSelectedRoute(persistedState, tproxyState, runtimeSettings),
                 allowIpv6 = runtimeSettings.allowIpv6,
             )
+            if (appPlan.proxyServerIds != persistedState.appProxyServerIds) {
+                return PhysicalRouteUpdateResult.RequiresReconnect
+            }
             val plan = gateway.createPlan(
                 appRoutingPlan = appPlan,
                 routeTable = runtimeSettings.routeTable,
@@ -247,8 +250,8 @@ internal class ActiveTproxyRouting(
                     ipv6 = updatedTproxy.ipv6Enabled,
                     appUid = environment.appUid,
                     otherVpnNetId = environment.otherVpnDns()?.netId ?: 0,
-                    profileIds = appRoutingPlan.routeProfileIds,
-                    bypassUids = plan.bypassUids,
+                    profileIds = updatedTproxy.effectiveDnsProxyProfileIds(appRoutingPlan.routeProfileIds),
+                    bypassUids = updatedTproxy.effectiveDnsProxyBypassUids(plan.bypassUids),
                     blockedUids = plan.blockedUids,
                     forceUids = appRoutingPlan.explicitSystemProxyUids(),
                     bypassLan = updatedTproxy.bypassLan,
@@ -295,8 +298,8 @@ internal class ActiveTproxyRouting(
                 ipv6 = tproxyState.ipv6Enabled,
                 appUid = environment.appUid,
                 otherVpnNetId = environment.otherVpnDns()?.netId ?: 0,
-                profileIds = appRoutingPlan.routeProfileIds,
-                bypassUids = bypassUids,
+                profileIds = tproxyState.effectiveDnsProxyProfileIds(appRoutingPlan.routeProfileIds),
+                bypassUids = tproxyState.effectiveDnsProxyBypassUids(bypassUids),
                 blockedUids = appRoutingPlan.blockedUids - environment.appUid,
                 forceUids = appRoutingPlan.explicitSystemProxyUids(),
                 bypassLan = tproxyState.bypassLan,
@@ -317,4 +320,38 @@ internal class ActiveTproxyRouting(
     }
 }
 
+internal fun TproxyRuntimeState.effectiveDnsProxyProfileIds(routeProfileIds: Set<Int>): Set<Int> {
+    if (standDownRoutes.none { ':' !in it } || standDownCoversUidZero) return routeProfileIds
+    val coveredRanges = parseUidRangeStrings(otherVpnUidRanges.orEmpty())
+    if (coveredRanges.isEmpty()) return routeProfileIds
+    return routeProfileIds.filterNot { profileId ->
+        val profileRange = com.material.xray.core.model.appUidRangeForProfile(profileId)
+        coveredRanges.any { covered -> profileRange.first >= covered.first && profileRange.last <= covered.last }
+    }.toSet()
+}
+
+internal fun TproxyRuntimeState.effectiveDnsProxyBypassUids(baseBypassUids: Set<Int>): Set<Int> {
+    if (standDownRoutes.none { ':' !in it } || standDownCoversUidZero) return baseBypassUids
+    val extraUids = mutableSetOf<Int>()
+    for (range in parseUidRangeStrings(otherVpnUidRanges.orEmpty())) {
+        if (range.last - range.first <= MAX_EXPANDED_STAND_DOWN_UIDS) {
+            for (uid in range) extraUids += uid
+        }
+    }
+    return if (extraUids.isEmpty()) baseBypassUids else baseBypassUids + extraUids
+}
+
+private fun parseUidRangeStrings(ranges: List<String>): List<IntRange> = ranges.mapNotNull { raw ->
+    val trimmed = raw.trim()
+    val dash = trimmed.indexOf('-')
+    if (dash < 0) {
+        trimmed.toIntOrNull()?.let { it..it }
+    } else {
+        val start = trimmed.substring(0, dash).toIntOrNull()
+        val end = trimmed.substring(dash + 1).toIntOrNull()
+        if (start != null && end != null && start <= end) start..end else null
+    }
+}
+
+private const val MAX_EXPANDED_STAND_DOWN_UIDS = 256
 private const val TPROXY_FULL_AUDIT_INTERVAL_MS = 10 * 60_000L

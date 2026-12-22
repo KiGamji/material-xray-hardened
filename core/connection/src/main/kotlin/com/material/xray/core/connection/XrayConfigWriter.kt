@@ -136,7 +136,7 @@ internal class XrayConfigWriter(
         // capture the core's own connections and loop them back into it.
         val outboundMark = when {
             tproxyPlan != null -> PROTECTED_FROM_VPN_MARK
-            managesSystemRouting -> runtimeSettings.fwmark
+            managesSystemRouting -> TunManager.effectiveBypassFwmark(runtimeSettings.fwmark)
             else -> 0
         }
 
@@ -148,7 +148,7 @@ internal class XrayConfigWriter(
             writeOverride(
                 runtimeSettings = runtimeSettings,
                 xrayApiEndpoint = xrayApiEndpoint,
-                inbounds = effectiveInbounds,
+                inbounds = effectiveInbounds + listOfNotNull(dnsProxyInbound),
                 outboundMark = outboundMark,
                 outboundInterface = overrideOutboundInterface,
                 clearOutboundInterfaces = unboundTproxy || overrideOutboundInterface == null,

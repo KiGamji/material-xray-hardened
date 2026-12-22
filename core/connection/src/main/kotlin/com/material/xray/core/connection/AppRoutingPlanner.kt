@@ -31,6 +31,15 @@ data class AppRoutingPlan(
         .flatMap { it.uids.asSequence() }
         .filter { uid -> !isApplicationUid(uid) && isExplicitlyRoutableUid(uid) }
         .toSet()
+
+    fun forcedProxyUids(): Set<Int> {
+        val forcedRouteUids = tunRoutes.asSequence()
+            .zip(proxyServerIds.asSequence())
+            .filter { (_, routeKey) -> routeKey < 0L && routeKey != Long.MIN_VALUE }
+            .flatMap { (route, _) -> route.uids.asSequence() }
+            .toSet()
+        return explicitSystemProxyUids() + forcedRouteUids
+    }
 }
 
 interface RoutingPlanBuilder {
@@ -92,20 +101,22 @@ class AppRoutingPlanner(
         val explicitDefaultSelected = assignmentsWithUid
             .filter { it.route.mode == AppRouteMode.DefaultSelected && !it.route.alwaysProxied }
             .map { it.uid }
-            .filter { it > 0 }
+            .filter { it > 0 && it !in directUids }
             .toSet()
         val defaultProxyUids = expandWithSdkSandboxUids(
             explicitDefaultSelected,
             expandSdkSandbox,
-        )
+        ) - directUids
         val alwaysProxiedUids = expandWithSdkSandboxUids(
             assignmentsWithUid
                 .filter { it.route.mode == AppRouteMode.DefaultSelected && it.route.alwaysProxied }
                 .map { it.uid },
             expandSdkSandbox,
-        )
+        ) - directUids
 
-        val proxyAssignments = assignmentsWithUid.proxyAssignments()
+        val proxyAssignments = assignmentsWithUid
+            .filter { it.uid !in directUids }
+            .proxyAssignments()
 
         if (defaultProxyUids.isEmpty() && alwaysProxiedUids.isEmpty() && proxyAssignments.isEmpty()) {
             return emptyPlan(directUids, blockedUids, routeProfileIds)

@@ -70,7 +70,13 @@ class RootKillSwitchTest {
         val tproxyApply = RootKillSwitch.applyCommand(tproxyPolicy)
         assertTrue(tproxyApply.contains("-m mark --mark 0x20000000/0x60000000 -j RETURN"))
         assertTrue(tproxyApply.contains("-m owner --uid-owner 0 -p udp --dport 53 -j RETURN"))
+        assertTrue(tproxyApply.contains("ip6tables -w 2 -t filter -A MXKS -m owner --uid-owner 0 -p tcp --dport 853 -j RETURN") || tproxyApply.contains("-A MXKS -m owner --uid-owner 0 -p tcp --dport 853 -j RETURN"))
         assertEquals(0, shSyntaxCheck(tproxyApply))
+
+        // When tunnel is active and tunnelTetheredClients == false, MXKSF must NOT reject native Wi-Fi Hotspot / USB Tethering FORWARD!
+        val untetheredActive = RootKillSwitch.applyCommand(tunPolicy.copy(tunnelTetheredClients = false))
+        assertFalse(untetheredActive.contains("-A MXKSF"))
+        assertEquals(0, shSyntaxCheck(untetheredActive))
     }
 
     private fun shSyntaxCheck(command: String): Int = ProcessBuilder("sh", "-c", "set -f; IFS=; exec sh -n -c \$MXRAY_TEST_CMD")

@@ -4,6 +4,7 @@ import com.material.xray.core.root.shellQuote
 import com.material.xray.core.xray.FirewallCommands
 import com.material.xray.core.xray.FirewallCommands.IPV4
 import com.material.xray.core.xray.FirewallCommands.IPV6
+import com.material.xray.core.xray.FirewallRestoreBatch
 import com.material.xray.core.xray.appTunAddressCidr
 import com.material.xray.core.xray.appTunIpv6AddressCidr
 import com.material.xray.core.xray.shellAnd
@@ -189,7 +190,7 @@ internal object TunFirewallRules {
         allowIpv6: Boolean,
     ): String {
         val tun = shellQuote(tunName)
-        val ipv4Commands = buildList {
+        val ipv4Rules = buildList {
             add("$IPV4 -t nat -N $APP_SOURCE_NAT_CHAIN")
             appRoutesWithRanges.forEach { (routeIndex, ranges) ->
                 val tunIp = appTunAddressCidr(routeIndex).substringBefore('/')
@@ -203,8 +204,13 @@ internal object TunFirewallRules {
             }
             add("$IPV4 -t nat -I POSTROUTING 1 -j $APP_SOURCE_NAT_CHAIN")
         }
+        val ipv4Restore = FirewallRestoreBatch(IPV4, "nat", ipv4Rules).command()
+        val ipv4Standalone = ipv4Rules.shellAnd()
+        val ipv4Command = "if ${FirewallCommands.restoreAvailable()}; then $ipv4Restore || { $ipv4Standalone; }; else $ipv4Standalone; fi"
+
         val ipv6Commands = if (allowIpv6) {
-            val rules = buildList {
+            val v6BatchRules = buildList {
+                add("$IPV6 -t nat -N $APP_SOURCE_NAT_CHAIN")
                 appRoutesWithRanges.forEach { (routeIndex, ranges) ->
                     val tunIpv6 = appTunIpv6AddressCidr(routeIndex).substringBefore('/')
                     ranges.forEach { range ->
@@ -216,10 +222,13 @@ internal object TunFirewallRules {
                     }
                 }
                 add("$IPV6 -t nat -I POSTROUTING 1 -j $APP_SOURCE_NAT_CHAIN")
-            }.shellAnd()
+            }
+            val v6Restore = FirewallRestoreBatch(IPV6, "nat", v6BatchRules).command()
+            val v6Standalone = v6BatchRules.drop(1).shellAnd()
             listOf(
-                "if $IPV6 -t nat -N $APP_SOURCE_NAT_CHAIN 2>/dev/null; then " +
-                    "if $rules 2>/dev/null; then true; else " +
+                "if ${FirewallCommands.restoreAvailable()} && $v6Restore 2>/dev/null; then true; " +
+                    "elif $IPV6 -t nat -N $APP_SOURCE_NAT_CHAIN 2>/dev/null; then " +
+                    "if $v6Standalone 2>/dev/null; then true; else " +
                     "while $IPV6 -t nat -D POSTROUTING -j $APP_SOURCE_NAT_CHAIN 2>/dev/null; do :; done; " +
                     "$IPV6 -t nat -F $APP_SOURCE_NAT_CHAIN 2>/dev/null || true; " +
                     "$IPV6 -t nat -X $APP_SOURCE_NAT_CHAIN 2>/dev/null || true; fi; fi",
@@ -227,7 +236,7 @@ internal object TunFirewallRules {
         } else {
             emptyList()
         }
-        return (ipv4Commands + ipv6Commands).shellAnd()
+        return (listOf(ipv4Command) + ipv6Commands).shellAnd()
     }
 
     fun appSourceNatCleanupCommand(): String = buildList {

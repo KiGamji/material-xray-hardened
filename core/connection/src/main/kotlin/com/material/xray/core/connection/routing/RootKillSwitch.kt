@@ -150,13 +150,15 @@ class RootKillSwitch(
                     addAll(forwardRules(tool, policy))
                 },
             )
-            val ensureHooks = listOf(
-                "$tool -t filter -C OUTPUT -j $OUTPUT_CHAIN 2>/dev/null || $tool -t filter -I OUTPUT 1 -j $OUTPUT_CHAIN",
-                "$tool -t filter -C FORWARD -j $FORWARD_CHAIN 2>/dev/null || $tool -t filter -I FORWARD 1 -j $FORWARD_CHAIN",
+            val ensureHooksAtTop = listOf(
+                "while $tool -t filter -D OUTPUT -j $OUTPUT_CHAIN 2>/dev/null; do :; done",
+                "$tool -t filter -I OUTPUT 1 -j $OUTPUT_CHAIN",
+                "while $tool -t filter -D FORWARD -j $FORWARD_CHAIN 2>/dev/null; do :; done",
+                "$tool -t filter -I FORWARD 1 -j $FORWARD_CHAIN",
             ).shellAnd()
             return "if $tool -t filter -S $OUTPUT_CHAIN >/dev/null 2>&1 && " +
                 "$tool -t filter -S $FORWARD_CHAIN >/dev/null 2>&1; then " +
-                "${refreshBatch.command()} && $ensureHooks; else " +
+                "${refreshBatch.command()} && $ensureHooksAtTop; else " +
                 "while $tool -t filter -D OUTPUT -j $OUTPUT_CHAIN 2>/dev/null; do :; done; " +
                 "while $tool -t filter -D FORWARD -j $FORWARD_CHAIN 2>/dev/null; do :; done; " +
                 "$tool -t filter -F $OUTPUT_CHAIN 2>/dev/null || true; $tool -t filter -X $OUTPUT_CHAIN 2>/dev/null || true; " +
@@ -167,10 +169,12 @@ class RootKillSwitch(
         private fun standaloneToolCommand(tool: String, policy: RootKillSwitchPolicy): String = buildList {
             add("$tool -t filter -N $OUTPUT_CHAIN 2>/dev/null || $tool -t filter -F $OUTPUT_CHAIN")
             addAll(outputRules(tool, policy))
-            add("$tool -t filter -C OUTPUT -j $OUTPUT_CHAIN 2>/dev/null || $tool -t filter -I OUTPUT 1 -j $OUTPUT_CHAIN")
+            add("while $tool -t filter -D OUTPUT -j $OUTPUT_CHAIN 2>/dev/null; do :; done")
+            add("$tool -t filter -I OUTPUT 1 -j $OUTPUT_CHAIN")
             add("$tool -t filter -N $FORWARD_CHAIN 2>/dev/null || $tool -t filter -F $FORWARD_CHAIN")
             addAll(forwardRules(tool, policy))
-            add("$tool -t filter -C FORWARD -j $FORWARD_CHAIN 2>/dev/null || $tool -t filter -I FORWARD 1 -j $FORWARD_CHAIN")
+            add("while $tool -t filter -D FORWARD -j $FORWARD_CHAIN 2>/dev/null; do :; done")
+            add("$tool -t filter -I FORWARD 1 -j $FORWARD_CHAIN")
         }.shellAnd()
 
         private fun outputRules(tool: String, policy: RootKillSwitchPolicy): List<String> = buildList {
@@ -209,12 +213,20 @@ class RootKillSwitch(
                 add("$pfx -p udp --dport $port -j $dnsUdpReject")
             }
 
-            // 6. Configured Bypass LAN (non-DNS private subnets minus active FakeDNS pools).
+            // 6. Explicitly forced-proxy UIDs ("Always Proxied" / forced system UIDs) must never
+            //    bypass the tunnel onto local LAN subnets during lockdown.
+            val forcedUids = policy.forcedProxyUids - policy.bypassUids - policy.appUid
+            uidRanges(forcedUids).forEach { range ->
+                add("$pfx -m owner --uid-owner $range -p tcp -j REJECT --reject-with tcp-reset")
+                add("$pfx -m owner --uid-owner $range -j $fallbackReject")
+            }
+
+            // 7. Configured Bypass LAN (non-DNS private subnets minus active FakeDNS pools).
             if (policy.bypassLan) {
                 addAll(lanBypassExemptions(pfx, isIpv6, policy))
             }
 
-            // 7. Reject ownerless TCP TIME_WAIT packets from a torn-down TPROXY connection.
+            // 8. Reject ownerless TCP TIME_WAIT packets from a torn-down TPROXY connection.
             val connmarkPfx = policy.trackedTproxyConnmarkPrefix
             val connmarkMsk = policy.trackedTproxyConnmarkMask
             if (!policy.isTunnelActive && connmarkPfx != null && connmarkMsk != null) {
@@ -225,24 +237,20 @@ class RootKillSwitch(
                 )
             }
 
-            // 8. Reject all remaining traffic from managed Android profiles (apps, SDK Sandboxes,
-            //    isolated renderers) and explicitly proxy-assigned system UIDs.
+            // 9. Reject all remaining traffic from managed Android profiles (apps, SDK Sandboxes,
+            //    isolated renderers).
             val profiles = policy.routeProfileIds.ifEmpty { setOf(0) }.toSortedSet()
             profiles.forEach { profileId ->
                 val range = appUidRangeForProfile(profileId)
                 add("$pfx -m owner --uid-owner ${range.first}-${range.last} -p tcp -j REJECT --reject-with tcp-reset")
                 add("$pfx -m owner --uid-owner ${range.first}-${range.last} -j $fallbackReject")
             }
-            val extraSystemUids = (policy.forcedProxyUids - policy.bypassUids - policy.appUid).filterNot { uid ->
-                profiles.any { profileId -> uid in appUidRangeForProfile(profileId) }
-            }.toSet()
-            uidRanges(extraSystemUids).forEach { range ->
-                add("$pfx -m owner --uid-owner $range -p tcp -j REJECT --reject-with tcp-reset")
-                add("$pfx -m owner --uid-owner $range -j $fallbackReject")
-            }
         }
 
         private fun forwardRules(tool: String, policy: RootKillSwitchPolicy): List<String> = buildList {
+            // When the tunnel is up and the user disabled "Tunnel tethered clients", leave
+            // Android's native Wi-Fi Hotspot / USB Tethering FORWARD chain untouched.
+            if (policy.isTunnelActive && !policy.tunnelTetheredClients) return@buildList
             val isIpv6 = tool == IPV6
             val pfx = "$tool -t filter -A $FORWARD_CHAIN"
             val fallbackReject = if (isIpv6) "REJECT --reject-with icmp6-no-route" else "REJECT --reject-with icmp-net-unreachable"
@@ -307,7 +315,9 @@ class RootKillSwitch(
                     add("$pfx -p tcp ! -o ${shellQuote(upstreamDev)} -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN")
                 }
             }
-            if (policy.isTunnelActive && policy.dnsProxyActive && familyAllowed) {
+            if (policy.isTunnelActive && policy.dnsProxyActive) {
+                // Root dnsproxyd intercepts proxied UIDs at /dev/socket/dnsproxyd, so real netd
+                // (UID 0) only serves bypassed apps and system link daemons on both IPv4 and IPv6.
                 for (port in listOf(53, 853)) {
                     add("$pfx -m owner --uid-owner 0 -p udp --dport $port -j RETURN")
                     add("$pfx -m owner --uid-owner 0 -p tcp --dport $port -j RETURN")

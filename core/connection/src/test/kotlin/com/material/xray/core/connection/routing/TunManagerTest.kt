@@ -213,8 +213,8 @@ class TunManagerTest {
         assertTrue(commands[2].contains("rule add iif lo uidrange 10002-10002 table 110 prio 9985"))
         assertTrue(commands[2].contains("-t nat -A MXTSNAT -o 'wlan1' -m owner --uid-owner 10002 ! -s 10.0.1.1/32 -j SNAT --to-source 10.0.1.1"))
         assertTrue(commands[3].contains("rule del iif lo uidrange 10000-10000 table 102 prio 9984"))
-        assertTrue(commands[3].contains("v4_remaining=\$(ip rule show table 102)"))
-        assertTrue(commands[3].contains("v6_remaining=\$(ip -6 rule show table 102)"))
+        assertTrue(commands[3].contains("v4_remaining=\$(ip rule show)"))
+        assertTrue(commands[3].contains("v6_remaining=\$(ip -6 rule show)"))
         commands.forEach { command ->
             assertEquals(0, shProcess(command, syntaxOnly = true).start().waitFor())
         }
@@ -453,11 +453,11 @@ class TunManagerTest {
         )
 
         assertTrue(result.success)
-        val removal = commands.single { it.contains("remaining=\$(ip rule show table 102") }
+        val removal = commands.single { it.contains("v4_remaining=\$(ip rule show)") }
         assertTrue(removal.contains("rule del iif lo uidrange 10000-99999 table 102 prio 9984"))
         assertTrue(removal.contains("ip -force -batch"))
         assertTrue(removal.contains("ip -6 -force -batch"))
-        assertTrue(removal.contains("*'9984:'*) false"))
+        assertTrue(removal.contains("*'9981:'*|*'9984:'*) false"))
         commands.forEach { command ->
             assertEquals(0, shProcess(command, syntaxOnly = true).start().waitFor())
         }
@@ -468,7 +468,7 @@ class TunManagerTest {
         val commands = mutableListOf<String>()
         val manager = TunManager { command ->
             commands += command
-            if (command.contains("remaining=\$(ip rule show table 102")) {
+            if (command.contains("v4_remaining=\$(ip rule show)")) {
                 RootShell.Result(1, "", "guard remains")
             } else {
                 successfulCommand()
@@ -487,7 +487,7 @@ class TunManagerTest {
 
         assertFalse(result.success)
         assertTrue(result.error.orEmpty().contains("guard removal"))
-        assertEquals(1, commands.count { it.contains("remaining=\$(ip rule show table 102") })
+        assertEquals(1, commands.count { it.contains("v4_remaining=\$(ip rule show)") })
     }
 
     @Test

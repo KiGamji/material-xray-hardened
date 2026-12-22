@@ -130,7 +130,21 @@ class LiveKernelRoutingLeakTest {
                 )
                 assertTrue("Expected IPv6 ENETUNREACH/EACCES, got $ipv6Outcome", ipv6Outcome != "ok")
 
-                // Bypassed app and Xray's own fwmark=255 socket DO reach ISP as configured.
+                // Unprivileged app socket marked with Android fwmarkd netId=255 (colliding with low-bit fwmark=255!)
+                // MUST still be captured into wlan1 TUN rather than bypassing prio 10 to the ISP!
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.NORMAL_APP_UID,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "TUN_APP_NETID255_COLLISION",
+                        fwmark = 255,
+                    ),
+                )
+
+                // Bypassed app and Xray's own isolated effectiveBypassFwmark(255) socket DO reach ISP as configured.
                 assertEquals(
                     "ok",
                     env.sendPacket(
@@ -150,7 +164,7 @@ class LiveKernelRoutingLeakTest {
                         dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
                         dstPort = 443,
                         tag = "XRAY_MARKED_EGRESS",
-                        fwmark = 255,
+                        fwmark = TunManager.effectiveBypassFwmark(255),
                     ),
                 )
 
@@ -158,8 +172,8 @@ class LiveKernelRoutingLeakTest {
                 val tunTags = tunCaptured.map { it.tag }.toSet()
                 val ispTags = env.ispPackets().map { it.tag }.toSet()
                 assertTrue(
-                    "Expected TUN to capture TUN_APP_V4, TUN_NETD_DNS53_V4, and TUN_WEBRTC_BOUND_SRC, got $tunTags",
-                    setOf("TUN_APP_V4", "TUN_NETD_DNS53_V4", "TUN_WEBRTC_BOUND_SRC").all { it in tunTags },
+                    "Expected TUN to capture TUN_APP_V4, TUN_APP_NETID255_COLLISION, TUN_NETD_DNS53_V4, and TUN_WEBRTC_BOUND_SRC, got $tunTags",
+                    setOf("TUN_APP_V4", "TUN_APP_NETID255_COLLISION", "TUN_NETD_DNS53_V4", "TUN_WEBRTC_BOUND_SRC").all { it in tunTags },
                 )
                 val webrtcPkt = tunCaptured.first { it.tag == "TUN_WEBRTC_BOUND_SRC" }
                 assertEquals("Expected WebRTC bound socket source IP rewritten to 10.0.1.1", "10.0.1.1", webrtcPkt.srcIp)

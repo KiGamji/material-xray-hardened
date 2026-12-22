@@ -96,6 +96,7 @@ interface TunRoutingGateway {
     suspend fun replacePhysicalBypassRoute(
         bypassTable: Int,
         physicalRoute: TunManager.PhysicalRoute,
+        allowIpv6: Boolean = false,
     ): TunManager.RoutingResult
 
     suspend fun installTransitionGuard(
@@ -109,7 +110,7 @@ interface TunRoutingGateway {
         dnsProxyActive: Boolean,
     ): TunManager.RoutingResult = TunManager.RoutingResult(success = true)
 
-    suspend fun removeTransitionGuard(routeTable: Int): Boolean = true
+    suspend fun removeTransitionGuard(routeTable: Int, removeFirewallGuards: Boolean = false): Boolean = true
 }
 
 class StateFileRoutingStateStore(
@@ -201,7 +202,8 @@ class TunManagerRoutingGateway(
     override suspend fun replacePhysicalBypassRoute(
         bypassTable: Int,
         physicalRoute: TunManager.PhysicalRoute,
-    ): TunManager.RoutingResult = tunManager.replacePhysicalBypassRoute(bypassTable, physicalRoute)
+        allowIpv6: Boolean,
+    ): TunManager.RoutingResult = tunManager.replacePhysicalBypassRoute(bypassTable, physicalRoute, allowIpv6)
 
     override suspend fun installTransitionGuard(
         routeTable: Int,
@@ -223,7 +225,10 @@ class TunManagerRoutingGateway(
         dnsProxyActive = dnsProxyActive,
     )
 
-    override suspend fun removeTransitionGuard(routeTable: Int): Boolean = tunManager.removeTransitionGuard(routeTable)
+    override suspend fun removeTransitionGuard(
+        routeTable: Int,
+        removeFirewallGuards: Boolean,
+    ): Boolean = tunManager.removeTransitionGuard(routeTable, removeFirewallGuards)
 }
 
 class ActiveRoutingUpdater(
@@ -237,6 +242,8 @@ class ActiveRoutingUpdater(
     onProgressStarted: (ConnectionProgress) -> Long = { 0L },
     onProgressFinished: (Long) -> Unit = {},
     private val rootDnsProxy: RootDnsProxyController = NoOpRootDnsProxyController,
+    private val hasIpv6OnlyNetworkDns: () -> Boolean = { false },
+    private val otherVpnNetId: () -> Int = { 0 },
 ) : ActiveRoutingController {
     private val stepExecutor = ConnectionStepExecutor(
         elapsedRealtime = elapsedRealtime,
@@ -345,6 +352,7 @@ class ActiveRoutingUpdater(
                         blockedUids = appRoutingPlan.blockedUids - appUidProvider(),
                         appUid = appUidProvider(),
                         dnsProxyActive = dnsProxyActive,
+                        rejectSystemIpv6Dns = !dnsProxyActive && !hasIpv6OnlyNetworkDns(),
                     )
                 },
             ),
@@ -364,7 +372,7 @@ class ActiveRoutingUpdater(
                     port = dnsProxyPort,
                     ipv6 = allowIpv6,
                     appUid = appUidProvider(),
-                    otherVpnNetId = 0,
+                    otherVpnNetId = otherVpnNetId(),
                     profileIds = appRoutingPlan.routeProfileIds,
                     bypassUids = runtimeBypassUids(appRoutingPlan.directUids),
                     blockedUids = appRoutingPlan.blockedUids - appUidProvider(),
@@ -424,6 +432,7 @@ class ActiveRoutingUpdater(
                     tunGateway.replacePhysicalBypassRoute(
                         bypassTable = routeTable + 1,
                         physicalRoute = physicalRoute,
+                        allowIpv6 = persistedState.ipv6Enabled,
                     )
                 },
             ),

@@ -184,10 +184,12 @@ internal fun tproxyOutputRules(
     }
     addDnsPort53OutputRules(tool, chain, plan, baseMark, groupMask)
     // Forced groups ignore routing rules, LAN bypass included, so they are marked before it.
-    // DNS is already marked by now and keeps going to the core.
+    // DNS is already marked by now and keeps going to the core; non-TCP/UDP (e.g. unprivileged ICMP)
+    // is dropped so forced apps cannot ping local LAN hosts directly.
     forcedGroups.forEach { group ->
         tproxyUidRanges(group.uids).forEach { range ->
             addMarkRules(tool, chain, range, group.state.mark, groupMask)
+            add("$tool -t mangle -A $chain -m owner --uid-owner ${range.tproxyArgument()} -m mark ! --mark $prefix/$mask -j DROP")
         }
     }
     if (state.bypassLan) {
