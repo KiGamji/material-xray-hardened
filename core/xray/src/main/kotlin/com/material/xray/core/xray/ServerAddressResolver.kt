@@ -35,6 +35,8 @@ class ServerAddressResolver(
     private val nanoTime: () -> Long = System::nanoTime,
     /** Keeps the last-known addresses across restarts; without it they live only as long as the process. */
     private val lastKnownFile: File? = null,
+    /** Optional physical-network DNS servers queried directly from this UID when system `netd` is locked down. */
+    private val directDnsServers: (() -> List<String>)? = null,
 ) {
     data class Result(
         val server: ServerConfig,
@@ -198,7 +200,10 @@ class ServerAddressResolver(
             }
         },
         fallbackLookup = { resolveWithOkHttpDns(host) },
-    )
+    ).ifEmpty {
+        val servers = directDnsServers?.invoke() ?: return@ifEmpty emptyList()
+        DirectSocketDnsResolver.lookup(host, servers)
+    }
 
     /** Names the original host where TLS or the transport would otherwise fall back to a pinned address. */
     private fun ServerConfig.withHostDefaults(originalHost: String): ServerConfig {

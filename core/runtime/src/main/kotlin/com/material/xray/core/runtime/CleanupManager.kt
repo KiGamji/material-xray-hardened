@@ -3,6 +3,7 @@ package com.material.xray.core.runtime
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.material.xray.core.connection.routing.RootKillSwitch
 import com.material.xray.core.connection.routing.TproxyManager
 import com.material.xray.core.connection.routing.TunManager
 import com.material.xray.core.model.RootConnectionBackend
@@ -34,20 +35,38 @@ class CleanupManager(
 
     fun consumeKnownCleanState(): Boolean = cleanMarker.exists() && cleanMarker.delete()
 
-    suspend fun ensureCleanState(fallbackTunName: String = "xray0", preserveTproxyGuard: Boolean = false): Boolean = cleanUp(stateFile.read(), fallbackTunName, preserveTproxyGuard)
+    suspend fun ensureCleanState(
+        fallbackTunName: String = "xray0",
+        preserveTproxyGuard: Boolean = false,
+        preserveKillSwitch: Boolean = false,
+    ): Boolean = cleanUp(stateFile.read(), fallbackTunName, preserveTproxyGuard, preserveKillSwitch)
 
-    suspend fun ensureKnownStateStopped(fallbackTunName: String = "xray0", preserveTproxyGuard: Boolean = false): Boolean {
+    suspend fun ensureKnownStateStopped(
+        fallbackTunName: String = "xray0",
+        preserveTproxyGuard: Boolean = false,
+        preserveKillSwitch: Boolean = false,
+    ): Boolean {
         val state = stateFile.read() ?: return false
-        return cleanUp(state, fallbackTunName, preserveTproxyGuard)
+        return cleanUp(state, fallbackTunName, preserveTproxyGuard, preserveKillSwitch)
     }
 
-    private suspend fun cleanUp(state: XrayState?, fallbackTunName: String, preserveTproxyGuard: Boolean): Boolean {
-        val cleaned = runStages(cleanupStages(state, fallbackTunName, preserveTproxyGuard))
+    private suspend fun cleanUp(
+        state: XrayState?,
+        fallbackTunName: String,
+        preserveTproxyGuard: Boolean,
+        preserveKillSwitch: Boolean,
+    ): Boolean {
+        val cleaned = runStages(cleanupStages(state, fallbackTunName, preserveTproxyGuard, preserveKillSwitch))
         if (cleaned && !preserveTproxyGuard) stateFile.delete()
         return cleaned
     }
 
-    private fun cleanupStages(state: XrayState?, fallbackTunName: String, preserveTproxyGuard: Boolean): List<CleanupStage> = buildList {
+    private fun cleanupStages(
+        state: XrayState?,
+        fallbackTunName: String,
+        preserveTproxyGuard: Boolean,
+        preserveKillSwitch: Boolean,
+    ): List<CleanupStage> = buildList {
         add(CleanupStage("DNS proxy", dnsProxyCleanupCommand(dnsProxyLauncherPath, state?.dnsProxyPid)))
         add(CleanupStage("processes", ownedProcessStopCommand(configPath, appUid, state?.xrayPid)))
         add(CleanupStage("API firewall", apiFirewall.removeCommand(appUid)))
@@ -65,6 +84,9 @@ class CleanupManager(
         }
         val tproxyCommand = TproxyManager.cleanupCommand(state?.tproxy ?: state?.transitionGuard, appUid, preserveTproxyGuard)
         add(CleanupStage("TPROXY routing", tproxyCommand))
+        if (!preserveKillSwitch) {
+            add(CleanupStage("kill switch", RootKillSwitch.cleanupCommand()))
+        }
     }
 
     /**

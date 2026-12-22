@@ -49,6 +49,9 @@ class XrayServiceModeTest {
                 alwaysOnVpn = false,
             ),
         )
+        assertFalse(shouldFallbackFromRootToVpnService(interactiveConnect = false, vpnPermissionGranted = true))
+        assertFalse(shouldFallbackFromRootToVpnService(interactiveConnect = true, vpnPermissionGranted = false))
+        assertTrue(shouldFallbackFromRootToVpnService(interactiveConnect = true, vpnPermissionGranted = true))
     }
 
     @Test

@@ -1808,19 +1808,30 @@ class ConnectionManagerTest {
         var cleanStarted: CompletableDeferred<Unit>? = null
         var releaseClean: CompletableDeferred<Unit>? = null
         var lastPreserveTproxyGuard = false
+        var lastPreserveKillSwitch = false
         var knownCleanState = false
 
-        override suspend fun ensureCleanState(fallbackTunName: String, preserveTproxyGuard: Boolean): Boolean {
+        override suspend fun ensureCleanState(
+            fallbackTunName: String,
+            preserveTproxyGuard: Boolean,
+            preserveKillSwitch: Boolean,
+        ): Boolean {
             cleanCalls += 1
             lastPreserveTproxyGuard = preserveTproxyGuard
+            lastPreserveKillSwitch = preserveKillSwitch
             cleanStarted?.complete(Unit)
             releaseClean?.await()
             return cleanResult
         }
 
-        override suspend fun ensureKnownStateStopped(fallbackTunName: String, preserveTproxyGuard: Boolean): Boolean {
+        override suspend fun ensureKnownStateStopped(
+            fallbackTunName: String,
+            preserveTproxyGuard: Boolean,
+            preserveKillSwitch: Boolean,
+        ): Boolean {
             knownStateStopCalls += 1
             lastPreserveTproxyGuard = preserveTproxyGuard
+            lastPreserveKillSwitch = preserveKillSwitch
             return knownStateStopped
         }
 

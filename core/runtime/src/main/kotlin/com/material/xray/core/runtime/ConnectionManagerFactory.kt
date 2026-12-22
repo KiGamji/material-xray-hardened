@@ -36,6 +36,7 @@ import com.material.xray.core.connection.TunManagerRoutingGateway
 import com.material.xray.core.connection.XrayBinaryConnectionAdapter
 import com.material.xray.core.connection.XrayCliRoutingUpdater
 import com.material.xray.core.connection.XrayConnectionApiClientFactory
+import com.material.xray.core.connection.routing.RootKillSwitch
 import com.material.xray.core.connection.routing.TproxyManager
 import com.material.xray.core.connection.routing.TunManager
 import com.material.xray.core.data.repository.ProviderGeoDataManager
@@ -187,9 +188,17 @@ internal class AndroidConnectionEnvironment(
 internal class CleanupManagerConnectionAdapter(
     private val cleanupManager: CleanupManager,
 ) : ConnectionCleanup {
-    override suspend fun ensureCleanState(fallbackTunName: String, preserveTproxyGuard: Boolean): Boolean = cleanupManager.ensureCleanState(fallbackTunName, preserveTproxyGuard)
+    override suspend fun ensureCleanState(
+        fallbackTunName: String,
+        preserveTproxyGuard: Boolean,
+        preserveKillSwitch: Boolean,
+    ): Boolean = cleanupManager.ensureCleanState(fallbackTunName, preserveTproxyGuard, preserveKillSwitch)
 
-    override suspend fun ensureKnownStateStopped(fallbackTunName: String, preserveTproxyGuard: Boolean): Boolean = cleanupManager.ensureKnownStateStopped(fallbackTunName, preserveTproxyGuard)
+    override suspend fun ensureKnownStateStopped(
+        fallbackTunName: String,
+        preserveTproxyGuard: Boolean,
+        preserveKillSwitch: Boolean,
+    ): Boolean = cleanupManager.ensureKnownStateStopped(fallbackTunName, preserveTproxyGuard, preserveKillSwitch)
 
     override fun recordKnownCleanState(): Boolean = cleanupManager.recordKnownCleanState()
 
@@ -232,7 +241,12 @@ class ConnectionManagerFactory(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val serverAddressResolver by lazy {
-        ServerAddressResolver(AndroidPlatformDns(context), lastKnownFile = File(context.noBackupFilesDir, "server_addresses.json"))
+        val env = AndroidConnectionEnvironment(context)
+        ServerAddressResolver(
+            platformDns = AndroidPlatformDns(context),
+            lastKnownFile = File(context.noBackupFilesDir, "server_addresses.json"),
+            directDnsServers = env::networkDnsServers,
+        )
     }
     private val rootCertificateBundle by lazy {
         AndroidRootCertificateBundle(
@@ -329,6 +343,7 @@ class ConnectionManagerFactory(
                 rootCertificateBundle.prepare(File(environment.binDir, XRAY_CERTIFICATE_BUNDLE_FILE))
             },
             rootDnsProxy = rootDnsProxy,
+            killSwitch = RootKillSwitch(shell),
             startTelemetrySpan = telemetryReporter::startConnectionStep,
             recordTelemetryStepFailure = telemetryReporter::recordConnectionStepFailure,
         )

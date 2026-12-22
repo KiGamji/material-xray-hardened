@@ -1,5 +1,7 @@
 package com.material.xray.core.connection.live
 
+import com.material.xray.core.connection.routing.RootKillSwitch
+import com.material.xray.core.connection.routing.RootKillSwitchPolicy
 import com.material.xray.core.connection.routing.TproxyManager
 import com.material.xray.core.connection.routing.TproxyTrafficGroup
 import com.material.xray.core.connection.routing.TproxyTrafficPlan
@@ -491,6 +493,106 @@ class LiveKernelRoutingLeakTest {
             } finally {
                 env.killDaemon(firstDaemonPid)
             }
+        }
+    }
+
+    @Test
+    fun `persistent MXKS kernel barrier enforces fail-closed lockdown while preserving bypass UIDs, LAN non-DNS, and OS link daemons`() = runBlocking {
+        LiveNetnsEnvironment.create().use { env ->
+            val killSwitch = RootKillSwitch { cmd -> env.executeInDevice(cmd) }
+            val forcedSystemUid = 1_001
+            val clatSystemUid = 1_029
+
+            val lockdownPolicy = RootKillSwitchPolicy(
+                appUid = LiveNetnsEnvironment.APP_UID,
+                bypassUids = setOf(LiveNetnsEnvironment.APP_UID, LiveNetnsEnvironment.BYPASS_APP_UID),
+                forcedProxyUids = setOf(forcedSystemUid),
+                routeProfileIds = setOf(0, 10, 95),
+                bypassLan = true,
+                allowIpv6 = false,
+                fakeDnsIpv4Pool = "198.18.0.0/15",
+                fakeDnsIpv6Pool = "fc00::/18",
+            )
+            val applied = killSwitch.apply(lockdownPolicy)
+            assertTrue("RootKillSwitch.apply failed: ${applied.error}", applied.success)
+            assertTrue("Expected MXKS installed", killSwitch.isInstalled())
+            env.clearCapturedPackets()
+
+            // 1. All app UIDs (personal, Work Profile, Private Space, SDK Sandbox), forced system UID,
+            //    and netd DNS (including router LAN DNS 192.168.100.1:53 & DoT 853!) MUST be rejected!
+            for ((uid, dstIp, dstPort) in listOf(
+                Triple(LiveNetnsEnvironment.NORMAL_APP_UID, LiveNetnsEnvironment.PUBLIC_WEB_IPV4, 443),
+                Triple(LiveNetnsEnvironment.NORMAL_APP_UID, LiveNetnsEnvironment.PUBLIC_DNS_IPV6, 443),
+                Triple(LiveNetnsEnvironment.WORK_PROFILE_APP_UID, LiveNetnsEnvironment.PUBLIC_WEB_IPV4, 443),
+                Triple(LiveNetnsEnvironment.PRIVATE_SPACE_APP_UID, LiveNetnsEnvironment.PUBLIC_WEB_IPV4, 443),
+                Triple(LiveNetnsEnvironment.SDK_SANDBOX_UID, LiveNetnsEnvironment.PUBLIC_WEB_IPV4, 443),
+                Triple(forcedSystemUid, LiveNetnsEnvironment.PUBLIC_WEB_IPV4, 443),
+                Triple(0, LiveNetnsEnvironment.PUBLIC_DNS_IPV4, 53),
+                Triple(0, LiveNetnsEnvironment.ISP_GW_IPV4, 53), // Router LAN DNS 192.168.100.1:53!
+                Triple(0, LiveNetnsEnvironment.PUBLIC_DNS_IPV4, 853),
+                Triple(LiveNetnsEnvironment.NORMAL_APP_UID, "198.18.0.42", 443), // FakeDNS carved out of LAN!
+            )) {
+                val res = env.sendPacket(
+                    uid = uid,
+                    protocol = if (dstPort == 53) "udp" else "tcp",
+                    dstIp = dstIp,
+                    dstPort = dstPort,
+                    tag = "MXKS_BLOCK_${uid}_$dstPort",
+                )
+                assertTrue("Expected MXKS to reject uid=$uid dst=$dstIp:$dstPort, got $res", res != "ok")
+            }
+            assertTrue("Expected zero ISP leaks under MXKS lockdown, got ${env.ispPackets()}", env.ispPackets().isEmpty())
+
+            // 2. Direct/Bypass app UID, MaterialXray bootstrap APP_UID (direct UDP DNS), Bypass LAN non-DNS
+            //    (192.168.100.1:443), and un-routed Android OS link daemon (AID_CLAT 1029) MUST work!
+            assertEquals(
+                "ok",
+                env.sendPacket(
+                    uid = LiveNetnsEnvironment.BYPASS_APP_UID,
+                    protocol = "tcp",
+                    dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                    dstPort = 443,
+                    tag = "MXKS_BYPASS_OK",
+                ),
+            )
+            assertEquals(
+                "ok",
+                env.sendPacket(
+                    uid = LiveNetnsEnvironment.APP_UID,
+                    protocol = "udp",
+                    dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV4,
+                    dstPort = 53,
+                    tag = "MXKS_BOOTSTRAP_DNS_OK",
+                ),
+            )
+            assertEquals(
+                "ok",
+                env.sendPacket(
+                    uid = LiveNetnsEnvironment.NORMAL_APP_UID,
+                    protocol = "tcp",
+                    dstIp = LiveNetnsEnvironment.ISP_GW_IPV4, // 192.168.100.1:443 (LAN non-DNS!)
+                    dstPort = 443,
+                    tag = "MXKS_LAN_HTTP_OK",
+                ),
+            )
+            assertEquals(
+                "ok",
+                env.sendPacket(
+                    uid = clatSystemUid,
+                    protocol = "udp",
+                    dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                    dstPort = 443,
+                    tag = "MXKS_CLAT_OS_OK",
+                ),
+            )
+            assertEquals(
+                setOf("MXKS_BYPASS_OK", "MXKS_BOOTSTRAP_DNS_OK", "MXKS_LAN_HTTP_OK", "MXKS_CLAT_OS_OK"),
+                env.ispPackets().mapNotNull { it.tag.takeIf(String::isNotEmpty) }.toSet(),
+            )
+
+            // 3. Clean teardown removes MXKS and MXKSF completely.
+            assertTrue("Expected MXKS removal to succeed", killSwitch.remove())
+            assertTrue("Expected MXKS uninstalled", !killSwitch.isInstalled())
         }
     }
 }

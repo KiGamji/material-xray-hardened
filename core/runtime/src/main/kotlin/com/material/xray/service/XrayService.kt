@@ -114,7 +114,6 @@ import com.material.xray.core.xray.ConfigGenerator
 import com.material.xray.core.xray.TproxyCompatibility
 import com.material.xray.core.xray.TunInterfaceDetector
 import com.material.xray.core.xray.XrayState
-import com.material.xray.core.xray.XrayStateReadResult
 import java.io.FileDescriptor
 import java.io.PrintWriter
 import java.text.NumberFormat
@@ -215,8 +214,16 @@ class XrayService(
     private var lastRootAccessConfirmedAtMs = 0L
     private var processRecoveryJob: Job? = null
     private var alwaysOnRetryJob: Job? = null
+    private var rootSessionRetryJob: Job? = null
+    private var rootSessionRetryAttempt = 0
     private var waitingForNetworkFallbackJob: Job? = null
     private var fullReconfigurationPending = false
+
+    @Volatile
+    private var rootSessionWanted = false
+
+    @Volatile
+    private var interactiveConnectInProgress = false
 
     /** Whether the running session carries IPv6, which later partial updates must keep. */
     @Volatile
@@ -338,28 +345,11 @@ class XrayService(
             onConnected = {
                 alwaysOnRetryJob?.cancel()
                 alwaysOnRetryJob = null
+                cancelRootSessionRetry()
                 setWaitingForNetworkMarker(false)
             },
-            onWaitingForNetwork = {
-                alwaysOnRetryJob?.cancel()
-                alwaysOnRetryJob = null
-                connectionManager.clearFailedTransitionGuard()
-                closeVpnInterface()
-                setWaitingForNetworkMarker(true)
-                if (currentPhysicalNetworkSnapshot() != null) {
-                    scheduleNetworkRetarget("network appeared while waiting", settle = false)
-                }
-            },
-            onExhausted = { failure ->
-                setWaitingForNetworkMarker(false)
-                connectionManager.clearFailedTransitionGuard()
-                closeVpnInterface()
-                if (isRunningAlwaysOnVpn() && failure.retryable) {
-                    scheduleAlwaysOnRetry()
-                } else {
-                    showConnectionFailureNotification(failure.message)
-                }
-            },
+            onWaitingForNetwork = ::handleWaitingForNetworkOutcome,
+            onExhausted = ::handleExhaustedOutcome,
             onCommandFailure = ::handleUnexpectedCommandFailure,
             onIdle = {
                 if (connectionStateCoordinator.state.value is ConnectionState.Disconnected) updateNotification()
@@ -532,7 +522,12 @@ class XrayService(
                     val config = (networkServerManager.selectForConnection() ?: Json.decodeFromString<ServerConfig>(configJson))
                         .withProfileDnsOverride(settingsRepo.lastServerId.first())
                     connectionLifecycle.updateActiveConfig(config)
-                    connectWithCurrentSettings(config)
+                    interactiveConnectInProgress = true
+                    try {
+                        connectWithCurrentSettings(config)
+                    } finally {
+                        interactiveConnectInProgress = false
+                    }
                 }
             }
 
@@ -627,13 +622,16 @@ class XrayService(
     private fun launchDisconnectCommand() {
         alwaysOnRetryJob?.cancel()
         alwaysOnRetryJob = null
+        cancelRootSessionRetry()
         cancelWaitingForNetworkRetry()
         launchConnectionCommand {
+            rootSessionWanted = false
+            connectionManager.setKeepKillSwitchArmed(false)
             connectionLifecycle.updateActiveConfig(null)
             activePhysicalNetwork = null
             setWaitingForNetworkMarker(false)
             stopProcessWatchdog()
-            connectionManager.disconnect()
+            connectionManager.disconnect(updateState = true, fastCleanup = true, preserveKillSwitch = false)
             closeVpnInterface()
             stopSelf()
         }
@@ -651,6 +649,7 @@ class XrayService(
         releaseNetworkRetargetWakeLock()
         releaseConnectionCommandWakeLock()
         processRecoveryJob?.cancel()
+        rootSessionRetryJob?.cancel()
         waitingForNetworkFallbackJob?.cancel()
         stopBalancerSelectionTracker()
         stopProcessWatchdog()
@@ -843,6 +842,14 @@ class XrayService(
         }
         sessionDeviceTunnel = runtimeSettings.deviceTunnel
         rootServiceRequested = runtimeSettings.useRootService
+        val wantsRootSession = runtimeSettings.useRootService && runtimeSettings.deviceTunnel && !forceVpnService
+        if (wantsRootSession) {
+            rootSessionWanted = true
+            connectionManager.setKeepKillSwitchArmed(true)
+        } else {
+            rootSessionWanted = false
+            connectionManager.setKeepKillSwitchArmed(false)
+        }
         val rootServiceAvailable = if (runtimeSettings.useRootService && !forceVpnService) {
             executeStep(
                 ConnectionStep(
@@ -857,6 +864,18 @@ class XrayService(
             false
         }
         if (runtimeSettings.useRootService && !forceVpnService && !rootServiceAvailable) {
+            val canFallbackToVpn = shouldFallbackFromRootToVpnService(
+                interactiveConnect = interactiveConnectInProgress,
+                vpnPermissionGranted = prepare(this) == null,
+            )
+            if (!canFallbackToVpn) {
+                val message = localizedString(R.string.connection_error_root_access_denied)
+                logBuffer.append(LogSource.APP, "Root runtime temporarily unavailable; failing closed and retrying")
+                connectionStateCoordinator.markError(message, retryable = true)
+                return ConnectionAttemptOutcome.Failed
+            }
+            rootSessionWanted = false
+            connectionManager.setKeepKillSwitchArmed(false)
             settingsRepo.setUseRootService(false)
             rootServiceRequested = false
             logBuffer.append(
@@ -1043,6 +1062,65 @@ class XrayService(
                 }
             }
         }
+    }
+
+    private fun scheduleRootSessionRetry() {
+        if (rootSessionRetryJob?.isActive == true) return
+        val delayMs = ROOT_RECOVERY_RETRY_DELAYS_MS[
+            rootSessionRetryAttempt.coerceAtMost(ROOT_RECOVERY_RETRY_DELAYS_MS.lastIndex),
+        ]
+        rootSessionRetryAttempt += 1
+        rootSessionRetryJob = scope.launch {
+            delay(delayMs)
+            runConnectionCommand {
+                rootSessionRetryJob = null
+                if (!rootSessionWanted) return@runConnectionCommand
+                if (connectionStateCoordinator.state.value is ConnectionState.Connected) return@runConnectionCommand
+                val config = loadLastServerConfig() ?: activeConfig ?: return@runConnectionCommand
+                logBuffer.append(LogSource.APP, "Retrying fail-closed root connection (attempt $rootSessionRetryAttempt)...")
+                connectionLifecycle.updateActiveConfig(config)
+                connectWithCurrentSettings(config)
+            }
+        }
+    }
+
+    private suspend fun handleWaitingForNetworkOutcome() {
+        alwaysOnRetryJob?.cancel()
+        alwaysOnRetryJob = null
+        cancelRootSessionRetry()
+        if (rootSessionWanted) {
+            connectionManager.setKeepKillSwitchArmed(true)
+            connectionManager.applyRootLockdown(bypassLan = settingsRepo.bypassLan.first())
+        }
+        connectionManager.clearFailedTransitionGuard()
+        closeVpnInterface()
+        setWaitingForNetworkMarker(true)
+        if (currentPhysicalNetworkSnapshot() != null) {
+            scheduleNetworkRetarget("network appeared while waiting", settle = false)
+        }
+    }
+
+    private suspend fun handleExhaustedOutcome(failure: ConnectionFailure) {
+        setWaitingForNetworkMarker(false)
+        if (rootSessionWanted) {
+            connectionManager.setKeepKillSwitchArmed(true)
+            connectionManager.applyRootLockdown(bypassLan = settingsRepo.bypassLan.first())
+        }
+        connectionManager.clearFailedTransitionGuard()
+        closeVpnInterface()
+        if (isRunningAlwaysOnVpn() && failure.retryable) {
+            scheduleAlwaysOnRetry()
+        } else if (rootSessionWanted && failure.retryable) {
+            scheduleRootSessionRetry()
+        } else {
+            showConnectionFailureNotification(failure.message)
+        }
+    }
+
+    private fun cancelRootSessionRetry() {
+        rootSessionRetryJob?.cancel()
+        rootSessionRetryJob = null
+        rootSessionRetryAttempt = 0
     }
 
     private fun isRunningAlwaysOnVpn(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1249,6 +1327,8 @@ class XrayService(
             return true
         }
         connectionStateCoordinator.restoreConnected(restoredState)
+        rootSessionWanted = true
+        connectionManager.setKeepKillSwitchArmed(true)
         val restoredIpv6 = withContext(ioDispatcher) { stateFile.read()?.ipv6Enabled } ?: false
         sessionAllowIpv6 = restoredIpv6
         sessionAutoIpv6 = restoredIpv6.takeIf { settingsRepo.ipv6Mode.first() == Ipv6Mode.Auto }
@@ -2151,10 +2231,15 @@ class XrayService(
     private suspend fun pauseTunnelForNetwork(reason: String, config: ServerConfig) {
         logBuffer.append(LogSource.APP, "Network unavailable ($reason); pausing tunnel until network returns")
         stopProcessWatchdog()
+        if (rootSessionWanted) {
+            connectionManager.setKeepKillSwitchArmed(true)
+            connectionManager.applyRootLockdown(bypassLan = settingsRepo.bypassLan.first())
+        }
         val stopped = connectionManager.disconnect(
             updateState = false,
             fastCleanup = true,
             preserveTproxyGuard = false,
+            preserveKillSwitch = rootSessionWanted,
         )
         if (!stopped) return
         activePhysicalNetwork = null
@@ -2172,6 +2257,9 @@ class XrayService(
         val latestConfig = activeConfig ?: return@runConnectionCommand NetworkRetargetResult.Done
         val state = connectionStateCoordinator.state.value
         if (state is ConnectionState.WaitingForNetwork) {
+            return@runConnectionCommand resumeFromWaitingForNetwork(reason, attempt, latestConfig)
+        }
+        if (state is ConnectionState.Error && state.retryable && rootSessionWanted) {
             return@runConnectionCommand resumeFromWaitingForNetwork(reason, attempt, latestConfig)
         }
         val latestState = state as? ConnectionState.Connected
@@ -3023,6 +3111,7 @@ class XrayService(
         private const val LOCAL_API_FAILURE_THRESHOLD = 3
         private const val HEALTH_CHECK_FAILURE_LOG_THRESHOLD = 3
         private const val ALWAYS_ON_RETRY_DELAY_MS = 30_000L
+        private val ROOT_RECOVERY_RETRY_DELAYS_MS = listOf(5_000L, 15_000L, 30_000L)
         private const val PROCESS_RESTART_DELAY_MS = 2_000L
         private const val PROCESS_WATCHDOG_INTERVAL_MS = 10_000L
         private const val TPROXY_HEALTH_CHECK_INTERVAL_MS = 60_000L
@@ -3108,12 +3197,6 @@ internal fun rootlessCaptivePortalBypassPackages(
     assignedPackages: Set<String>,
 ): Set<String> = if (bypassCaptivePortal) portalPackages - assignedPackages else emptySet()
 
-internal fun shouldUseRootService(
-    requested: Boolean,
-    available: Boolean,
-    alwaysOnVpn: Boolean,
-): Boolean = requested && available && !alwaysOnVpn
-
 private fun XrayRuntimeSettings.telemetryConnectionContext(alwaysOnVpn: Boolean) = TelemetryConnectionContext(
     mode = if (useRootService && !alwaysOnVpn) TelemetryServiceMode.Root else TelemetryServiceMode.Vpn,
     backend = rootConnectionBackend,
@@ -3139,39 +3222,6 @@ internal fun effectiveTproxyIpv6(
             compatibility is TproxyCompatibility.Supported &&
             !compatibility.ipv6
         )
-
-/**
- * Whether a root-managed runtime may still be installed and has to be cleaned before connecting.
- *
- * An unreadable state file may describe a live root runtime, so it is not mistaken for a clean
- * slate. Only root could have installed one, though: without root there is nothing to clean, and
- * a cleanup that can never succeed would block every connection attempt.
- */
-internal suspend fun mayHaveRootRuntime(
-    rootModeConfigured: Boolean,
-    persistedState: XrayStateReadResult,
-    isRootShellAvailable: suspend () -> Boolean,
-): Boolean = when {
-    rootModeConfigured -> true
-    persistedState is XrayStateReadResult.Present -> persistedState.state.physicalInterface != VPN_SERVICE_INTERFACE_LABEL
-    persistedState is XrayStateReadResult.Unreadable -> isRootShellAvailable()
-    else -> false
-}
-
-private fun XrayState?.canGuardBeforeCleanup(): Boolean {
-    if (this == null) return false
-    return tproxy != null || transitionGuard != null || ipRulesApplied || tunTransitionGuard
-}
-
-internal fun hasInterruptedRootSession(state: XrayState?): Boolean {
-    if (state == null || state.physicalInterface == VPN_SERVICE_INTERFACE_LABEL) return false
-    return state.rootConnectionBackend == RootConnectionBackend.Tproxy ||
-        state.transitionGuard != null ||
-        state.ipRulesApplied ||
-        state.tunTransitionGuard
-}
-
-internal fun shouldCleanRecordedRootRuntime(state: XrayState?, connectIfMissing: Boolean): Boolean = connectIfMissing && state != null && state.physicalInterface != VPN_SERVICE_INTERFACE_LABEL
 
 internal fun shouldVerifyRootRoute(
     passiveHealthMonitoringEnabled: Boolean,

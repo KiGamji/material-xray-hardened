@@ -1,6 +1,8 @@
 package com.material.xray.core.connection
 
 import com.material.xray.core.common.log.AppLogger
+import com.material.xray.core.connection.routing.NoOpRootKillSwitchGateway
+import com.material.xray.core.connection.routing.RootKillSwitchGateway
 import com.material.xray.core.connection.routing.TproxyManager
 import com.material.xray.core.connection.routing.TproxyTrafficGroup
 import com.material.xray.core.connection.routing.TproxyTrafficPlan
@@ -147,8 +149,18 @@ class XrayBinaryConnectionAdapter(
 }
 
 interface ConnectionCleanup {
-    suspend fun ensureCleanState(fallbackTunName: String = "xray0", preserveTproxyGuard: Boolean = false): Boolean
-    suspend fun ensureKnownStateStopped(fallbackTunName: String = "xray0", preserveTproxyGuard: Boolean = false): Boolean
+    suspend fun ensureCleanState(
+        fallbackTunName: String = "xray0",
+        preserveTproxyGuard: Boolean = false,
+        preserveKillSwitch: Boolean = false,
+    ): Boolean
+
+    suspend fun ensureKnownStateStopped(
+        fallbackTunName: String = "xray0",
+        preserveTproxyGuard: Boolean = false,
+        preserveKillSwitch: Boolean = false,
+    ): Boolean
+
     fun recordKnownCleanState(): Boolean
     fun consumeKnownCleanState(): Boolean
 }
@@ -402,6 +414,7 @@ data class ConnectionManagerDependencies(
     val xrayRoutingUpdater: ConnectionXrayRoutingUpdater,
     val prepareCertificateBundle: suspend () -> Unit,
     val rootDnsProxy: RootDnsProxyController = NoOpRootDnsProxyController,
+    val killSwitch: RootKillSwitchGateway = NoOpRootKillSwitchGateway,
     val startTelemetrySpan: (ConnectionProgress, ConnectionTelemetryStep?) -> TelemetrySpan? = { _, _ -> null },
     val recordTelemetryStepFailure: (ConnectionTelemetryStep) -> Unit = {},
 )

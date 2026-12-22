@@ -80,7 +80,11 @@ internal interface XrayRuntimeStrategy : XrayRuntimeProcess {
      * that state is known to be current. Returns false when the cleanup itself failed, which is a
      * condition the next connection attempt has to repair.
      */
-    suspend fun release(fastCleanup: Boolean, preserveTproxyGuard: Boolean = false): Boolean
+    suspend fun release(
+        fastCleanup: Boolean,
+        preserveTproxyGuard: Boolean = false,
+        preserveKillSwitch: Boolean = false,
+    ): Boolean
 
     /** Stops the core without waiting, for use while the owning service is being destroyed. */
     fun requestStop()
@@ -125,12 +129,22 @@ internal class RootXrayRuntimeStrategy(
 
     override suspend fun readExit(): CoreExit = processSupervisor.readExit()
 
-    override suspend fun release(fastCleanup: Boolean, preserveTproxyGuard: Boolean): Boolean = if (
-        fastCleanup && cleanup.ensureKnownStateStopped(preserveTproxyGuard = preserveTproxyGuard)
+    override suspend fun release(
+        fastCleanup: Boolean,
+        preserveTproxyGuard: Boolean,
+        preserveKillSwitch: Boolean,
+    ): Boolean = if (
+        fastCleanup && cleanup.ensureKnownStateStopped(
+            preserveTproxyGuard = preserveTproxyGuard,
+            preserveKillSwitch = preserveKillSwitch,
+        )
     ) {
         true
     } else {
-        cleanup.ensureCleanState(preserveTproxyGuard = preserveTproxyGuard)
+        cleanup.ensureCleanState(
+            preserveTproxyGuard = preserveTproxyGuard,
+            preserveKillSwitch = preserveKillSwitch,
+        )
     }
 
     // The core is not a child of this process, so there is no signal to send from a service that
@@ -188,7 +202,11 @@ internal class VpnServiceXrayRuntimeStrategy(
 
     // Nothing is installed outside the process, so stopping the child and dropping the record it
     // left behind is the whole teardown.
-    override suspend fun release(fastCleanup: Boolean, preserveTproxyGuard: Boolean): Boolean {
+    override suspend fun release(
+        fastCleanup: Boolean,
+        preserveTproxyGuard: Boolean,
+        preserveKillSwitch: Boolean,
+    ): Boolean {
         processSupervisor.stop()
         if (!preserveTproxyGuard) stateStore.delete()
         return true
