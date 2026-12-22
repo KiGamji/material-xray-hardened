@@ -241,11 +241,15 @@ class XrayService(
     private var rootSessionRetryJob: Job? = null
     private var rootSessionRetryAttempt = 0
     private var rootLockdownRetryJob: Job? = null
+    private var rootLockdownRetryAttempt = 0
     private var waitingForNetworkFallbackJob: Job? = null
     private var fullReconfigurationPending = false
 
     @Volatile
     private var rootSessionWanted = false
+
+    @Volatile
+    private var rootSessionEstablished = false
 
     @Volatile
     private var alwaysOnPendingUnlock = false
@@ -395,6 +399,9 @@ class XrayService(
                 alwaysOnRetryJob = null
                 cancelRootSessionRetry()
                 cancelRootLockdownRetry()
+                if (connectionManager.isUsingRootRuntime) {
+                    rootSessionEstablished = true
+                }
                 setWaitingForNetworkMarker(false)
                 setRootFailClosedMarker(false)
                 if (!directBootRuntimeActive && isUserUnlocked()) {
@@ -733,11 +740,15 @@ class XrayService(
         alwaysOnRetryJob?.cancel()
         alwaysOnRetryJob = null
         alwaysOnPendingUnlock = false
+        rootSessionWanted = false
+        rootSessionEstablished = false
+        connectionLifecycle.updateActiveConfig(null)
         cancelRootSessionRetry()
         cancelRootLockdownRetry()
         cancelWaitingForNetworkRetry()
         launchConnectionCommand {
             rootSessionWanted = false
+            rootSessionEstablished = false
             setRootFailClosedMarker(false)
             val keepPersistentLockdown = !forceClearLockdown && isPersistentRootLockdownConfigured()
             connectionManager.setKeepKillSwitchArmed(keepPersistentLockdown)
@@ -1155,6 +1166,7 @@ class XrayService(
 
     private suspend fun clearRootSessionForVpnMode() {
         rootSessionWanted = false
+        rootSessionEstablished = false
         connectionManager.setKeepKillSwitchArmed(false)
         setRootFailClosedMarker(false)
         if (rootShell.isOpen()) {
@@ -1475,47 +1487,78 @@ class XrayService(
 
     private suspend fun handleExhaustedOutcome(failure: ConnectionFailure) {
         setWaitingForNetworkMarker(false)
-        val keepSessionFailClosed = rootSessionWanted && failure.retryable
-        settleFailedRootLockdown(keepSessionFailClosed)
+        val persistentLockdown = isPersistentRootLockdownConfigured()
+        val wantsSessionFailClosed = rootSessionWanted &&
+            failure.retryable &&
+            (persistentLockdown || rootSessionEstablished || !interactiveConnectInProgress)
+        val armedSessionFailClosed = settleFailedRootLockdown(wantsSessionFailClosed, persistentLockdown)
         connectionManager.clearFailedTransitionGuard()
         closeVpnInterface()
         connectionStateCoordinator.markError(
             message = failure.message,
             retryable = failure.retryable,
-            failClosedLockdown = keepSessionFailClosed,
+            failClosedLockdown = armedSessionFailClosed,
         )
         if (isRunningAlwaysOnVpn() && failure.retryable) {
             scheduleAlwaysOnRetry()
-        } else if (keepSessionFailClosed) {
+        } else if (armedSessionFailClosed) {
             scheduleRootSessionRetry()
         } else {
             showConnectionFailureNotification(failure.message)
         }
     }
 
-    private suspend fun settleFailedRootLockdown(keepSessionFailClosed: Boolean) {
-        setRootFailClosedMarker(keepSessionFailClosed)
-        if (!keepSessionFailClosed) rootSessionWanted = false
-        val keepLockdown = keepSessionFailClosed || isPersistentRootLockdownConfigured()
+    private suspend fun settleFailedRootLockdown(
+        wantsSessionFailClosed: Boolean,
+        persistentLockdown: Boolean,
+    ): Boolean {
+        val keepLockdown = wantsSessionFailClosed || persistentLockdown
         connectionManager.setKeepKillSwitchArmed(keepLockdown)
-        if (keepLockdown) {
-            if (connectionManager.applyRootLockdown(bypassLan = currentBypassLan())) {
-                cancelRootLockdownRetry()
-            } else {
-                scheduleRootLockdownRetry()
-            }
-        } else {
+        if (!keepLockdown) {
+            rootSessionWanted = false
+            rootSessionEstablished = false
+            setRootFailClosedMarker(false)
             cancelRootLockdownRetry()
             if (currentUseRootService() || rootShell.isOpen()) {
                 connectionManager.removeRootLockdown()
             }
+            return false
         }
+        val armed = connectionManager.applyRootLockdown(bypassLan = currentBypassLan())
+        if (armed) {
+            cancelRootLockdownRetry()
+            setRootFailClosedMarker(wantsSessionFailClosed)
+            if (!wantsSessionFailClosed) {
+                rootSessionWanted = false
+                rootSessionEstablished = false
+            }
+            return wantsSessionFailClosed
+        }
+        // If MXKS itself could not be installed and persistent 24/7 lockdown is OFF, fail cleanly
+        // without trapping the service in an infinite retry loop.
+        if (!persistentLockdown) {
+            rootSessionWanted = false
+            rootSessionEstablished = false
+            setRootFailClosedMarker(false)
+            connectionManager.setKeepKillSwitchArmed(false)
+            cancelRootLockdownRetry()
+            if (currentUseRootService() || rootShell.isOpen()) {
+                connectionManager.removeRootLockdown()
+            }
+            return false
+        }
+        setRootFailClosedMarker(wantsSessionFailClosed)
+        scheduleRootLockdownRetry()
+        return wantsSessionFailClosed
     }
 
     private fun scheduleRootLockdownRetry() {
         if (rootLockdownRetryJob?.isActive == true) return
+        if (rootLockdownRetryAttempt >= ROOT_LOCKDOWN_RETRY_DELAYS_MS.size) return
+        val delayMs = ROOT_LOCKDOWN_RETRY_DELAYS_MS[rootLockdownRetryAttempt]
+        rootLockdownRetryAttempt += 1
         rootLockdownRetryJob = scope.launch {
-            delay(ROOT_LOCKDOWN_RETRY_DELAY_MS)
+            delay(delayMs)
             runConnectionCommand {
                 rootLockdownRetryJob = null
                 if (directBootRuntimeActive || !isUserUnlocked()) {
@@ -1530,6 +1573,7 @@ class XrayService(
     private fun cancelRootLockdownRetry() {
         rootLockdownRetryJob?.cancel()
         rootLockdownRetryJob = null
+        rootLockdownRetryAttempt = 0
     }
 
     private fun cancelRootSessionRetry() {
@@ -1754,6 +1798,7 @@ class XrayService(
         }
         connectionStateCoordinator.restoreConnected(restoredState)
         rootSessionWanted = true
+        rootSessionEstablished = true
         setRootFailClosedMarker(false)
         connectionManager.setKeepKillSwitchArmed(true)
         publishRestoredIpv6State()
@@ -1839,6 +1884,7 @@ class XrayService(
         logBuffer.append(LogSource.APP, "Stopping restored Xray runtime without selected server config")
         val keepPersistent = isPersistentRootLockdownConfigured()
         rootSessionWanted = false
+        rootSessionEstablished = false
         setRootFailClosedMarker(false)
         connectionManager.setKeepKillSwitchArmed(keepPersistent)
         if (keepPersistent) {
@@ -3177,12 +3223,16 @@ class XrayService(
         val message = localizedString(
             if (databaseReadable) R.string.notification_unknown_connection_error else R.string.connection_error_database_unavailable,
         )
-        val keepSessionFailClosed = databaseReadable && rootSessionWanted
+        val persistentLockdown = isPersistentRootLockdownConfigured()
+        val wantsSessionFailClosed = databaseReadable &&
+            rootSessionWanted &&
+            (persistentLockdown || rootSessionEstablished || !interactiveConnectInProgress)
+        var armedSessionFailClosed = false
         stopProcessWatchdog()
         withContext(NonCancellable) {
             setWaitingForNetworkMarker(false)
-            settleFailedRootLockdown(keepSessionFailClosed)
-            val preserveKillSwitch = keepSessionFailClosed || isPersistentRootLockdownConfigured()
+            armedSessionFailClosed = settleFailedRootLockdown(wantsSessionFailClosed, persistentLockdown)
+            val preserveKillSwitch = armedSessionFailClosed || persistentLockdown
             runCatching {
                 connectionManager.disconnect(
                     updateState = false,
@@ -3195,11 +3245,11 @@ class XrayService(
         connectionStateCoordinator.markError(
             message,
             retryable = databaseReadable,
-            failClosedLockdown = keepSessionFailClosed,
+            failClosedLockdown = armedSessionFailClosed,
         )
         if (databaseReadable && isRunningAlwaysOnVpn()) {
             scheduleAlwaysOnRetry()
-        } else if (keepSessionFailClosed) {
+        } else if (armedSessionFailClosed) {
             scheduleRootSessionRetry()
         } else {
             showConnectionFailureNotification(message)
@@ -3686,7 +3736,7 @@ class XrayService(
         private const val WAITING_FOR_NETWORK_FALLBACK_INTERVAL_MS = 10_000L
         internal const val WAITING_FOR_NETWORK_MARKER_FILE = "waiting_for_network"
         internal const val ROOT_FAIL_CLOSED_MARKER_FILE = "root_fail_closed_session"
-        private const val ROOT_LOCKDOWN_RETRY_DELAY_MS = 2_000L
+        private val ROOT_LOCKDOWN_RETRY_DELAYS_MS = listOf(2_000L, 5_000L, 15_000L, 30_000L)
         private const val LOCAL_API_HEALTH_PROBE_INTERVAL_MS = 60_000L
         private const val MEMORY_HEALTH_CHECK_INTERVAL_MS = 10_000L
         private const val LOCAL_HEALTH_SNAPSHOT_INTERVAL_MS = 5 * 60_000L

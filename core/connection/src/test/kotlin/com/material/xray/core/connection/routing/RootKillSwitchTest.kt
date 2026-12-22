@@ -34,6 +34,12 @@ class RootKillSwitchTest {
         assertTrue(apply.contains("--uid-owner 9510000-9599999"))
         assertTrue(apply.contains("--uid-owner 1001 -p tcp -j REJECT"))
         assertTrue(apply.contains("-m connmark --mark 0x20000000/0x60000000"))
+        assertTrue("Expected numeric IGMP protocol 2 for Android Bionic compatibility", apply.contains("-p 2 -j RETURN"))
+        assertTrue("Expected numeric ICMPv6 protocol 58 for Android Bionic compatibility", apply.contains("-p 58 -s fe80::/10 -j RETURN"))
+        assertFalse(apply.contains("-p igmp"))
+        assertFalse(apply.contains("-p ipv6-icmp"))
+        assertFalse(apply.contains("-m icmp6"))
+        assertFalse(apply.contains("-m conntrack"))
 
         assertEquals(0, shSyntaxCheck(apply))
         assertEquals(0, shSyntaxCheck(cleanup))

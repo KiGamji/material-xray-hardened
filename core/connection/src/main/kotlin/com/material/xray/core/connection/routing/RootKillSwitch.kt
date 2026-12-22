@@ -100,7 +100,11 @@ class RootKillSwitch(
                 standaloneToolCommand(IPV4, policy),
                 standaloneToolCommand(IPV6, policy),
             ).shellAnd()
-            return "if ${FirewallCommands.restoreAvailable()}; then $restoreSetup || { $standaloneSetup; }; else $standaloneSetup; fi"
+            val setup = "if ${FirewallCommands.restoreAvailable()}; then $restoreSetup || { $standaloneSetup; }; else $standaloneSetup; fi"
+            return "mxks_was_installed=0; if ${installedCheckCommand()}; then mxks_was_installed=1; fi; " +
+                "if ( $setup ); then true; else " +
+                "if [ \"\$mxks_was_installed\" -eq 0 ]; then ${cleanupCommand()} >/dev/null 2>&1 || true; fi; " +
+                "false; fi"
         }
 
         fun cleanupCommand(): String = buildList {
@@ -275,20 +279,19 @@ class RootKillSwitch(
             add("$pfx -j $fallbackReject")
         }
 
+        // Use numeric IANA protocol numbers (2 = IGMP, 58 = ICMPv6) rather than symbolic names:
+        // Android's Bionic libc ships without /etc/protocols, so iptables-restore rejects `-p igmp`.
         private fun linkLayerExemptions(pfx: String, isIpv6: Boolean): List<String> = if (!isIpv6) {
             listOf(
                 "$pfx -p udp --sport 68 --dport 67 -j RETURN",
-                "$pfx -p igmp -j RETURN",
+                "$pfx -p 2 -j RETURN",
             )
         } else {
             listOf(
                 "$pfx -p udp -s fe80::/10 --sport 546 --dport 547 -j RETURN",
-                "$pfx -p ipv6-icmp -m icmp6 --icmpv6-type 133 -j RETURN",
-                "$pfx -p ipv6-icmp -m icmp6 --icmpv6-type 134 -j RETURN",
-                "$pfx -p ipv6-icmp -m icmp6 --icmpv6-type 135 -j RETURN",
-                "$pfx -p ipv6-icmp -m icmp6 --icmpv6-type 136 -j RETURN",
-                "$pfx -p ipv6-icmp -s fe80::/10 -d ff02::/16 -j RETURN",
-                "$pfx -p ipv6-icmp -s ::/128 -d ff02::/16 -j RETURN",
+                "$pfx -p 58 -s fe80::/10 -j RETURN",
+                "$pfx -p 58 -s ::/128 -j RETURN",
+                "$pfx -p 58 -d ff02::/16 -j RETURN",
             )
         }
 
@@ -309,11 +312,6 @@ class RootKillSwitch(
             val markMask = policy.activeTproxyMarkMask
             if (markPrefix != null && markMask != null && familyAllowed) {
                 add("$pfx -m mark --mark ${hex(markPrefix)}/${hex(markMask)} -j RETURN")
-                val upstream = policy.tetherUpstreamInterface?.takeIf { it.isNotBlank() }
-                if (policy.tunnelTetheredClients && upstream != null) {
-                    val upstreamDev = if (isIpv6) upstream.removePrefix("v4-") else upstream
-                    add("$pfx -p tcp ! -o ${shellQuote(upstreamDev)} -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN")
-                }
             }
             if (policy.isTunnelActive && policy.dnsProxyActive) {
                 // Root dnsproxyd intercepts proxied UIDs at /dev/socket/dnsproxyd, so real netd
