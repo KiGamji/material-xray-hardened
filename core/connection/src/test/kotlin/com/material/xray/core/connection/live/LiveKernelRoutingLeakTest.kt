@@ -62,10 +62,12 @@ class LiveKernelRoutingLeakTest {
                     allowIpv6 = false,
                     bypassUids = setOf(LiveNetnsEnvironment.APP_UID, LiveNetnsEnvironment.BYPASS_APP_UID),
                     routeProfileIds = setOf(0),
+                    appUid = LiveNetnsEnvironment.APP_UID,
+                    dnsProxyActive = false,
                 )
                 assertTrue("applyRouting failed: ${routing.error}", routing.success)
 
-                // Normal app IPv4 goes into wlan1 TUN (0 leaked packets at ISP); IPv6 is rejected.
+                // Normal app IPv4 AND system netd (UID 0) UDP/TCP 53 go into wlan1 TUN; DoT 853 & IPv6 are rejected (0 leak at ISP!).
                 assertEquals(
                     "ok",
                     env.sendPacket(
@@ -76,6 +78,32 @@ class LiveKernelRoutingLeakTest {
                         tag = "TUN_APP_V4",
                     ),
                 )
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = 0,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV4,
+                        dstPort = 53,
+                        tag = "TUN_NETD_DNS53_V4",
+                    ),
+                )
+                val netdDot853Outcome = env.sendPacket(
+                    uid = 0,
+                    protocol = "tcp",
+                    dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV4,
+                    dstPort = 853,
+                    tag = "TUN_NETD_DOT853_V4",
+                )
+                assertTrue("Expected netd DoT 853 ECONNREFUSED, got $netdDot853Outcome", netdDot853Outcome != "ok")
+                val netdIpv6DnsOutcome = env.sendPacket(
+                    uid = 0,
+                    protocol = "udp",
+                    dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV6,
+                    dstPort = 53,
+                    tag = "TUN_NETD_DNS53_V6",
+                )
+                assertTrue("Expected netd IPv6 DNS 53 rejection, got $netdIpv6DnsOutcome", netdIpv6DnsOutcome != "ok")
                 val ipv6Outcome = env.sendPacket(
                     uid = LiveNetnsEnvironment.NORMAL_APP_UID,
                     protocol = "udp",
@@ -111,7 +139,7 @@ class LiveKernelRoutingLeakTest {
 
                 val tunTags = env.tunPackets().map { it.tag }.toSet()
                 val ispTags = env.ispPackets().map { it.tag }.toSet()
-                assertTrue("Expected TUN to capture TUN_APP_V4, got $tunTags", "TUN_APP_V4" in tunTags)
+                assertTrue("Expected TUN to capture TUN_APP_V4 and TUN_NETD_DNS53_V4, got $tunTags", setOf("TUN_APP_V4", "TUN_NETD_DNS53_V4").all { it in tunTags })
                 assertEquals(setOf("TUN_BYPASS_APP", "XRAY_MARKED_EGRESS"), ispTags)
             } finally {
                 env.killDaemon(tunPid)

@@ -920,6 +920,7 @@ class ConnectionManager(
                     appRoutingPlan = setup.appRoutingPlan,
                     fakeDnsIpv4Pool = settings.fakeDnsIpv4Pool.takeIf { setup.dnsProxy != null },
                     fakeDnsIpv6Pool = settings.fakeDnsIpv6Pool.takeIf { setup.dnsProxy != null && settings.allowIpv6 },
+                    dnsProxyActive = setup.dnsProxy != null,
                 )
             if (!routingReady) {
                 apiReadiness.cancel()
@@ -1006,6 +1007,7 @@ class ConnectionManager(
         appRoutingPlan: AppRoutingPlan,
         fakeDnsIpv4Pool: String? = null,
         fakeDnsIpv6Pool: String? = null,
+        dnsProxyActive: Boolean = false,
     ): Boolean {
         if (!managesSystemRouting) return true
 
@@ -1038,6 +1040,9 @@ class ConnectionManager(
                         fakeDnsIpv4Pool = fakeDnsIpv4Pool,
                         fakeDnsIpv6Pool = fakeDnsIpv6Pool,
                         blockedUids = appRoutingPlan.blockedUids - environment.appUid,
+                        appUid = environment.appUid,
+                        dnsProxyActive = dnsProxyActive,
+                        rejectSystemIpv6Dns = !dnsProxyActive && !environment.hasIpv6OnlyNetworkDns(),
                     )
                 },
             ),

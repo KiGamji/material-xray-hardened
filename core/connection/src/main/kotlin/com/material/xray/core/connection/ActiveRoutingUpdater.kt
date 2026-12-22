@@ -88,6 +88,9 @@ interface TunRoutingGateway {
         fakeDnsIpv4Pool: String? = null,
         fakeDnsIpv6Pool: String? = null,
         blockedUids: Set<Int> = emptySet(),
+        appUid: Int = 0,
+        dnsProxyActive: Boolean = false,
+        rejectSystemIpv6Dns: Boolean = true,
     ): TunManager.RoutingResult
 
     suspend fun replacePhysicalBypassRoute(
@@ -157,6 +160,9 @@ class TunManagerRoutingGateway(
         fakeDnsIpv4Pool: String?,
         fakeDnsIpv6Pool: String?,
         blockedUids: Set<Int>,
+        appUid: Int,
+        dnsProxyActive: Boolean,
+        rejectSystemIpv6Dns: Boolean,
     ): TunManager.RoutingResult = tunManager.applyRouting(
         tunName = tunName,
         fwmark = fwmark,
@@ -174,6 +180,9 @@ class TunManagerRoutingGateway(
         fakeDnsIpv4Pool = fakeDnsIpv4Pool,
         fakeDnsIpv6Pool = fakeDnsIpv6Pool,
         blockedUids = blockedUids,
+        appUid = appUid,
+        dnsProxyActive = dnsProxyActive,
+        rejectSystemIpv6Dns = rejectSystemIpv6Dns,
     )
 
     override suspend fun replacePhysicalBypassRoute(
@@ -276,6 +285,7 @@ class ActiveRoutingUpdater(
         }
 
         val bypassTable = routeTable + 1
+        val dnsProxyActive = persistedState.dnsProxyPid != null && persistedState.dnsProxyPort != null
         val routingResult = stepExecutor.execute(
             ConnectionStep(
                 "IP routing update",
@@ -298,6 +308,8 @@ class ActiveRoutingUpdater(
                         fakeDnsIpv4Pool = fakeDnsIpv4Pool,
                         fakeDnsIpv6Pool = fakeDnsIpv6Pool,
                         blockedUids = appRoutingPlan.blockedUids - appUidProvider(),
+                        appUid = appUidProvider(),
+                        dnsProxyActive = dnsProxyActive,
                     )
                 },
             ),
