@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import android.net.ConnectivityManager
 import android.os.Build
+import android.os.Parcel
 import android.os.Process
 import android.os.UserHandle
 import android.os.UserManager
@@ -18,7 +19,7 @@ import com.material.xray.core.data.app.AppInventorySource
 import com.material.xray.core.data.app.RoutableApp
 import com.material.xray.core.data.app.RoutableAppSnapshot
 import com.material.xray.core.model.appKey
-import com.material.xray.core.model.isApplicationUid
+import com.material.xray.core.model.isExplicitlyRoutableUid
 import com.material.xray.core.model.profileIdForUid
 import com.material.xray.core.model.uidForProfile
 import com.material.xray.core.root.RootShell
@@ -83,9 +84,17 @@ class AppInventory(
             }
         }
         RoutableAppSnapshot(
-            apps = snapshot.apps.map { RoutableApp(packageName = it.packageName, profileId = it.profileId, uid = it.uid) },
+            apps = snapshot.apps.map {
+                RoutableApp(
+                    packageName = it.packageName,
+                    profileId = it.profileId,
+                    uid = it.uid,
+                    systemApp = it.systemApp,
+                )
+            },
             profileIds = snapshot.profileIds,
             captivePortalLoginUids = portalUids,
+            supportsSdkSandboxUids = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
         )
     }
 
@@ -129,13 +138,22 @@ class AppInventory(
         val pm = context.packageManager
         val currentProfileId = profileIdForUid(context.applicationInfo.uid)
         val profiles = userProfiles()
-        val profileIds = (profiles.mapNotNull { it.identifierOrNull() } + currentProfileId).toSet()
+        val rootUsersOutput = if (includeRootProfileNames || rootShell.isOpen()) {
+            runCatching { rootShell.execute("pm list users") }.getOrNull()?.takeIf { it.isSuccess }?.output
+        } else {
+            null
+        }
+        val discoveredProfileIds = buildSet {
+            add(currentProfileId)
+            profiles.mapNotNullTo(this) { it.identifierOrNull() }
+            rootUsersOutput?.let { addAll(parseSystemUserIds(it)) }
+        }
         val profileNames = if (includeUiMetadata) {
             resolveProfileNames(
                 pm = pm,
                 profiles = profiles,
                 currentProfileId = currentProfileId,
-                includeRootProfileNames = includeRootProfileNames,
+                rootUsersOutput = rootUsersOutput,
             )
         } else {
             emptyMap()
@@ -145,7 +163,7 @@ class AppInventory(
 
         val launcherApps = context.getSystemService(LauncherApps::class.java)
         val personalApps = personalApplications(launcherApps).filter { info ->
-            info.packageName != context.packageName && isApplicationUid(info.uid)
+            info.packageName != context.packageName && isExplicitlyRoutableUid(info.uid)
         }
         val profileActivities = if (launcherApps == null) {
             emptyList()
@@ -159,7 +177,7 @@ class AppInventory(
                         .filter { info ->
                             val profileId = profile.identifierOrNull() ?: profileIdForUid(info.applicationInfo.uid)
                             info.applicationInfo.packageName != context.packageName &&
-                                isApplicationUid(uidForProfile(profileId, info.applicationInfo.uid))
+                                isExplicitlyRoutableUid(uidForProfile(profileId, info.applicationInfo.uid))
                         }
                         .map { profile to it }
                 }
@@ -202,7 +220,7 @@ class AppInventory(
                     .thenBy { it.profileId }
                     .thenBy { it.packageName },
             ),
-            profileIds = profileIds,
+            profileIds = discoveredProfileIds + appsByKey.values.map { it.profileId },
             profileNames = profileNames,
         )
     }
@@ -259,11 +277,11 @@ class AppInventory(
         )
     }
 
-    private suspend fun resolveProfileNames(
+    private fun resolveProfileNames(
         pm: PackageManager,
         profiles: List<UserHandle>,
         currentProfileId: Int,
-        includeRootProfileNames: Boolean,
+        rootUsersOutput: String?,
     ): Map<Int, String> {
         val resolved = linkedMapOf<Int, String>()
         readCurrentUserName()
@@ -279,12 +297,9 @@ class AppInventory(
             }
         }
 
-        if (includeRootProfileNames) {
-            val result = runCatching { rootShell.execute("pm list users") }.getOrNull()
-            if (result?.isSuccess == true) {
-                parseSystemUserNames(result.output).forEach { (id, rawName) ->
-                    resolved[id] = normalizeProfileDisplayName(rawName, workProfile = id != currentProfileId)
-                }
+        if (rootUsersOutput != null) {
+            parseSystemUserNames(rootUsersOutput).forEach { (id, rawName) ->
+                resolved[id] = normalizeProfileDisplayName(rawName, workProfile = id != currentProfileId)
             }
         }
         return resolved
@@ -303,9 +318,23 @@ class AppInventory(
     }.getOrDefault(emptyList())
         .ifEmpty { listOf(Process.myUserHandle()) }
 
-    private fun UserHandle.identifierOrNull(): Int? = runCatching {
-        javaClass.getMethod("getIdentifier").invoke(this) as? Int
-    }.getOrNull()
+    // UserHandle.getIdentifier() is @hide @SystemApi and blocked by hidden-API enforcement on
+    // targetSdk 36+. UserHandle's public Parcelable representation writes mHandle as a single int32.
+    private fun UserHandle.identifierOrNull(): Int? {
+        val parcelId = runCatching {
+            val parcel = Parcel.obtain()
+            try {
+                writeToParcel(parcel, 0)
+                parcel.setDataPosition(0)
+                parcel.readInt().takeIf { it >= 0 }
+            } finally {
+                parcel.recycle()
+            }
+        }.getOrNull()
+        return parcelId
+            ?: parseUserHandleIdentifier(toString())
+            ?: hashCode().takeIf { it >= 0 }
+    }
 
     private companion object {
         const val PROFILE_BADGE_SENTINEL = "__mxray_profile__"
@@ -317,8 +346,22 @@ class AppInventory(
 }
 
 private val USER_INFO_PATTERN = Regex("""UserInfo\{(\d+):(.+):[0-9a-fA-F]+\}""")
+private val USER_INFO_ID_PATTERN = Regex("""UserInfo\{(\d+):[^}]*\}""")
+private val USER_HANDLE_TO_STRING_PATTERN = Regex("""UserHandle\{(\d+)\}""")
 private val WORK_PROFILE_SUFFIX = Regex("""[\s\-–—]+(?:profile|профиль)$""", RegexOption.IGNORE_CASE)
 private val COLLAPSE_WHITESPACE = Regex("""\s+""")
+
+internal fun parseSystemUserIds(output: String): Set<Int> = buildSet {
+    output.lineSequence().forEach { line ->
+        USER_INFO_ID_PATTERN.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let(::add)
+    }
+}
+
+internal fun parseUserHandleIdentifier(raw: String): Int? = USER_HANDLE_TO_STRING_PATTERN
+    .find(raw.trim())
+    ?.groupValues
+    ?.get(1)
+    ?.toIntOrNull()
 
 internal fun parseSystemUserNames(output: String): Map<Int, String> = buildMap {
     output.lineSequence().forEach { line ->

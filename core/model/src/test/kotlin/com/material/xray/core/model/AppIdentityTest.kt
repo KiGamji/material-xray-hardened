@@ -27,4 +27,22 @@ class AppIdentityTest {
         assertFalse(isApplicationUid(9_999))
         assertFalse(isApplicationUid(1_009_999))
     }
+
+    @Test
+    fun `maps Android 13 SDK sandbox companion UIDs and guards core daemon UIDs`() {
+        assertEquals(20_150, companionSdkSandboxUidOrNull(10_150))
+        assertEquals(1_020_150, companionSdkSandboxUidOrNull(1_010_150))
+        assertEquals(null, companionSdkSandboxUidOrNull(20_150))
+        assertEquals(null, companionSdkSandboxUidOrNull(1_000))
+        assertEquals(setOf(10_150, 20_150, 1_010_150, 1_020_150), expandWithSdkSandboxUids(listOf(10_150, 1_010_150), enabled = true))
+        assertEquals(setOf(10_150), expandWithSdkSandboxUids(listOf(10_150), enabled = false))
+
+        assertTrue(isExplicitlyRoutableUid(1_000))
+        assertTrue(isExplicitlyRoutableUid(2_000))
+        assertFalse(isExplicitlyRoutableUid(0))
+        assertFalse(isExplicitlyRoutableUid(1_010))
+        assertFalse(isExplicitlyRoutableUid(1_014))
+        assertFalse(isExplicitlyRoutableUid(1_051))
+        assertFalse(isExplicitlyRoutableUid(9_990))
+    }
 }

@@ -11,7 +11,8 @@ import com.material.xray.core.database.entity.AppRouteMode
 import com.material.xray.core.database.entity.routeAssignment
 import com.material.xray.core.model.ServerConfig
 import com.material.xray.core.model.appKey
-import com.material.xray.core.model.isApplicationUid
+import com.material.xray.core.model.expandWithSdkSandboxUids
+import com.material.xray.core.model.isExplicitlyRoutableUid
 import com.material.xray.core.model.profileIdForUid
 import com.material.xray.core.xray.AppProxyRoute
 import com.material.xray.core.xray.ServerAddressResolver
@@ -58,7 +59,7 @@ class AppRoutingPlanner(
         val assignmentsWithUid = assignments.mapNotNull { assignment ->
             val currentUid = installedAppsByKey[appKey(assignment.profileId, assignment.packageName)]?.uid
             val uid = currentUid?.takeIf { it > 0 } ?: assignment.uid
-            if (isApplicationUid(uid)) RoutedAppAssignment(assignment.routeAssignment(), uid) else null
+            if (isExplicitlyRoutableUid(uid)) RoutedAppAssignment(assignment.routeAssignment(), uid) else null
         }
         val assignmentUids = assignmentsWithUid
             .map { it.uid }
@@ -66,29 +67,36 @@ class AppRoutingPlanner(
         val autoBypassUids = if (bypassCaptivePortal()) {
             appSnapshot.captivePortalLoginUids
                 .asSequence()
-                .filter { isApplicationUid(it) && it !in assignmentUids }
+                .filter { isExplicitlyRoutableUid(it) && it !in assignmentUids }
                 .toSet()
         } else {
             emptySet()
         }
         val routeProfileIds = (appSnapshot.profileIds + (assignmentUids + autoBypassUids).map(::profileIdForUid)).ifEmpty { setOf(0) }
+        val expandSdkSandbox = appSnapshot.supportsSdkSandboxUids
 
-        val directUids = assignmentsWithUid.directUids() + autoBypassUids
-        val blockedUids = assignmentsWithUid.blockedUids()
+        val directUids = expandWithSdkSandboxUids(assignmentsWithUid.directUids() + autoBypassUids, expandSdkSandbox)
+        val blockedUids = expandWithSdkSandboxUids(assignmentsWithUid.blockedUids(), expandSdkSandbox)
 
         if (!includeTunRoutes) {
             return emptyPlan(directUids, blockedUids, routeProfileIds)
         }
 
-        val defaultProxyUids = assignmentsWithUid
+        val explicitDefaultSelected = assignmentsWithUid
             .filter { it.route.mode == AppRouteMode.DefaultSelected && !it.route.alwaysProxied }
             .map { it.uid }
             .filter { it > 0 }
             .toSet()
-        val alwaysProxiedUids = assignmentsWithUid
-            .filter { it.route.mode == AppRouteMode.DefaultSelected && it.route.alwaysProxied }
-            .map { it.uid }
-            .toSet()
+        val defaultProxyUids = expandWithSdkSandboxUids(
+            explicitDefaultSelected,
+            expandSdkSandbox,
+        )
+        val alwaysProxiedUids = expandWithSdkSandboxUids(
+            assignmentsWithUid
+                .filter { it.route.mode == AppRouteMode.DefaultSelected && it.route.alwaysProxied }
+                .map { it.uid },
+            expandSdkSandbox,
+        )
 
         val proxyAssignments = assignmentsWithUid.proxyAssignments()
 
@@ -108,6 +116,7 @@ class AppRoutingPlanner(
             alwaysProxiedUids = alwaysProxiedUids,
             proxyAssignments = proxyAssignments,
             allowIpv6 = allowIpv6,
+            expandSdkSandbox = expandSdkSandbox,
         )
     }
 
@@ -123,6 +132,7 @@ class AppRoutingPlanner(
         alwaysProxiedUids: Set<Int>,
         proxyAssignments: Map<ServerProxyRouteKey, List<RoutedAppAssignment>>,
         allowIpv6: Boolean,
+        expandSdkSandbox: Boolean,
     ): AppRoutingPlan {
         val routeBuilder = AppProxyRouteBuilder(baseRouteTable)
 
@@ -139,7 +149,7 @@ class AppRoutingPlanner(
                 routeCapReached = true
                 break
             }
-            addServerProxyRoute(routeBuilder, serverRoute, assignments, includeProxyRoutes, allowIpv6)
+            addServerProxyRoute(routeBuilder, serverRoute, assignments, includeProxyRoutes, allowIpv6, expandSdkSandbox)
         }
         if (routeCapReached) {
             log.append(
@@ -211,9 +221,10 @@ class AppRoutingPlanner(
         assignments: List<RoutedAppAssignment>,
         includeProxyRoutes: Boolean,
         allowIpv6: Boolean,
+        expandSdkSandbox: Boolean,
     ) {
         val serverId = key.serverId
-        val uids = assignments.map { it.uid }.filter { it > 0 }.toSet()
+        val uids = expandWithSdkSandboxUids(assignments.map { it.uid }.filter { it > 0 }, expandSdkSandbox)
         if (uids.isEmpty()) return
         val routeKey = when {
             key.alwaysProxied -> -serverId

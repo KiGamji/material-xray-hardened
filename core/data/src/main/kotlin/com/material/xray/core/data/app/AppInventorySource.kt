@@ -7,6 +7,7 @@ data class RoutableApp(
     val packageName: String,
     val profileId: Int,
     val uid: Int,
+    val systemApp: Boolean = false,
 ) {
     val appKey: String = appKey(profileId, packageName)
 }
@@ -15,6 +16,7 @@ data class RoutableAppSnapshot(
     val apps: List<RoutableApp>,
     val profileIds: Set<Int>,
     val captivePortalLoginUids: Set<Int> = emptySet(),
+    val supportsSdkSandboxUids: Boolean = false,
 )
 
 /**

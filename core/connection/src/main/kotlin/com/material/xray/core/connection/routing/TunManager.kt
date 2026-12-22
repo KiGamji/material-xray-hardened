@@ -1,7 +1,7 @@
 package com.material.xray.core.connection.routing
 
 import com.material.xray.core.model.appUidRangeForProfile
-import com.material.xray.core.model.isApplicationUid
+import com.material.xray.core.model.isExplicitlyRoutableUid
 import com.material.xray.core.model.profileIdForUid
 import com.material.xray.core.root.RootShell
 import com.material.xray.core.root.shellQuote
@@ -530,7 +530,7 @@ class TunManager internal constructor(
     }
 
     private fun includedUidRanges(uids: Set<Int>): List<IntRange> {
-        val included = uids.filter(::isApplicationUid).toSortedSet()
+        val included = uids.filter(::isExplicitlyRoutableUid).toSortedSet()
         if (included.isEmpty()) return emptyList()
 
         val ranges = mutableListOf<IntRange>()

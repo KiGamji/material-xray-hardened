@@ -54,6 +54,8 @@ class RootShell(
         val isSuccess get() = exitCode == 0
     }
 
+    fun isOpen(): Boolean = process?.isAliveCompat() == true
+
     suspend fun open(requiredNamespace: NetworkNamespace? = null): Boolean = withContext(ioDispatcher) {
         val expectedGeneration = closeGeneration.get()
         runInterruptible {

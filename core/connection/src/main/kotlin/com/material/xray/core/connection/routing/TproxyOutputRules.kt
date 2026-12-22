@@ -1,7 +1,7 @@
 package com.material.xray.core.connection.routing
 
 import com.material.xray.core.model.appUidRangeForProfile
-import com.material.xray.core.model.isApplicationUid
+import com.material.xray.core.model.isExplicitlyRoutableUid
 import com.material.xray.core.xray.FirewallCommands.IPV4
 import com.material.xray.core.xray.FirewallCommands.IPV6
 import com.material.xray.core.xray.TproxyRuntimeState
@@ -368,7 +368,7 @@ private val TproxyTrafficGroup.isForced: Boolean
 internal fun tproxyUidRangeArguments(uids: Set<Int>): List<String> = tproxyUidRanges(uids).map { it.tproxyArgument() }
 
 private fun tproxyUidRanges(uids: Set<Int>): List<IntRange> {
-    val sorted = uids.filter(::isApplicationUid).toSortedSet()
+    val sorted = uids.filter(::isExplicitlyRoutableUid).toSortedSet()
     if (sorted.isEmpty()) return emptyList()
     val ranges = mutableListOf<IntRange>()
     var start = sorted.first()

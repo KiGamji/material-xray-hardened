@@ -41,7 +41,7 @@ class AppRoutingPlannerTest {
                     assignment("direct.mode", uid = 11006, excluded = false, routeMode = "direct"),
                     assignment("block.mode", uid = 11007, excluded = false, routeMode = "block"),
                     assignment("default.server", uid = 11008, excluded = false, serverId = SERVER_ID, routeMode = "default_outbound"),
-                    assignment("system.daemon", uid = 1000, excluded = false, routeMode = "block"),
+                    assignment("protected.daemon", uid = 1051, excluded = false, routeMode = "block"),
                 ),
             ),
             serverRepository = serverRepository,
@@ -55,7 +55,7 @@ class AppRoutingPlannerTest {
                     app("direct.mode", uid = 12006),
                     app("block.mode", uid = 12007),
                     app("default.server", uid = 12008),
-                    app("system.daemon", uid = 1000),
+                    app("protected.daemon", uid = 1051),
                 ),
             ),
             serverAddressResolver = ServerAddressResolver(),
@@ -358,6 +358,56 @@ class AppRoutingPlannerTest {
         assertEquals(setOf(10_050), explicitOverridePlan.tunRoutes.single().uids)
     }
 
+    @Test
+    fun `expands companion SDK sandbox UIDs on Android 13+ and keeps unassigned apps off explicit default proxy group`() = runTest {
+        val defaultServer = server("Default", "198.51.100.1")
+        val specificServer = server("Specific", "203.0.113.7")
+        val planner = AppRoutingPlanner(
+            appBypassDao = FakeAppBypassDao(
+                listOf(
+                    assignment("bypass.app", uid = 10_150, excluded = true),
+                    assignment("blocked.app", uid = 10_180, excluded = false, routeMode = "block"),
+                    assignment("forced.system", uid = 1_000, excluded = false, routeMode = "default_selected", alwaysProxied = true),
+                    assignment("server.app", uid = 10_200, excluded = false, serverId = SERVER_ID),
+                    assignment("explicit.proxy", uid = 10_250, excluded = false, routeMode = "default_selected"),
+                ),
+            ),
+            serverRepository = ServerRepository(FakeServerDao(serverEntity(SERVER_ID, specificServer))),
+            appInventory = FakeAppInventory(
+                apps = listOf(
+                    RoutableApp("android", profileId = 0, uid = 1_001, systemApp = true),
+                    RoutableApp("forced.system", profileId = 0, uid = 1_000, systemApp = true),
+                    RoutableApp("bypass.app", profileId = 0, uid = 10_150),
+                    RoutableApp("blocked.app", profileId = 0, uid = 10_180),
+                    RoutableApp("server.app", profileId = 0, uid = 10_200),
+                    RoutableApp("explicit.proxy", profileId = 0, uid = 10_250),
+                    RoutableApp("regular.app", profileId = 0, uid = 10_300),
+                ),
+                supportsSdkSandboxUids = true,
+            ),
+            serverAddressResolver = ServerAddressResolver(),
+            log = LogBuffer(),
+            bypassCaptivePortal = { false },
+        )
+
+        val plan = planner.build(
+            baseRouteTable = BASE_TABLE,
+            includeProxyRoutes = true,
+            defaultProxyServer = defaultServer,
+        )
+
+        assertEquals(setOf(10_150, 20_150), plan.directUids)
+        assertEquals(setOf(10_180, 20_180), plan.blockedUids)
+        val routesByKey = plan.proxyServerIds.zip(plan.tunRoutes).toMap()
+        // Only explicitly assigned default_selected apps enter Long.MIN_VALUE (with companion SDK sandbox UID);
+        // unassigned regular.app (10300) and system UID 1001 stay on the base route.
+        assertEquals(setOf(10_250, 20_250), routesByKey.getValue(Long.MIN_VALUE).uids)
+        // Explicitly assigned system package UID 1000 IS routed into always-proxied group.
+        assertEquals(setOf(1_000), routesByKey.getValue(Long.MIN_VALUE + 1).uids)
+        // Server-routed app 10200 carries its SDK sandbox UID 20200 into the same server group.
+        assertEquals(setOf(10_200, 20_200), routesByKey.getValue(SERVER_ID).uids)
+    }
+
     private class FakeAppBypassDao(
         private val assignments: List<AppBypassEntity>,
     ) : AppBypassDao {
@@ -403,11 +453,13 @@ class AppRoutingPlannerTest {
     private class FakeAppInventory(
         private val apps: List<RoutableApp>,
         private val captivePortalLoginUids: Set<Int> = emptySet(),
+        private val supportsSdkSandboxUids: Boolean = false,
     ) : AppInventorySource {
         override suspend fun loadRoutingSnapshot(): RoutableAppSnapshot = RoutableAppSnapshot(
             apps = apps,
             profileIds = setOf(0),
             captivePortalLoginUids = captivePortalLoginUids,
+            supportsSdkSandboxUids = supportsSdkSandboxUids,
         )
     }
 

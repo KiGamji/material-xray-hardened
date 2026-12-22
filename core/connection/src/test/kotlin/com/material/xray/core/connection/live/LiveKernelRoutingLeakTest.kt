@@ -144,7 +144,7 @@ class LiveKernelRoutingLeakTest {
                     runtimeState = runtimeState,
                     groups = listOf(TproxyTrafficGroup(runtimeState.groups.single(), emptySet(), isBase = true)),
                     bypassUids = setOf(LiveNetnsEnvironment.APP_UID, LiveNetnsEnvironment.BYPASS_APP_UID),
-                    routeProfileIds = setOf(0),
+                    routeProfileIds = setOf(0, 10, 95),
                 )
 
                 val guardInstalled = tproxyManager.installGuard(plan)
@@ -155,7 +155,7 @@ class LiveKernelRoutingLeakTest {
                 assertTrue("TproxyManager.verify failed: ${verified.error}", verified.success)
                 assertTrue("TproxyManager.removeGuard failed", tproxyManager.removeGuard())
 
-                // App TCP (including TIME_WAIT final ACK!) and netd port-53 DNS are intercepted locally; 0 leak to ISP!
+                // Personal profile, Work Profile (10), Private Space (95), SDK Sandbox (20150), and netd DNS are ALL intercepted; 0 leak to ISP!
                 assertEquals(
                     "ok",
                     env.sendPacket(
@@ -164,6 +164,36 @@ class LiveKernelRoutingLeakTest {
                         dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
                         dstPort = 443,
                         tag = "TPROXY_APP_TCP",
+                    ),
+                )
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.WORK_PROFILE_APP_UID,
+                        protocol = "tcp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "TPROXY_WORK_PROFILE_TCP",
+                    ),
+                )
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.PRIVATE_SPACE_APP_UID,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "TPROXY_PRIVATE_SPACE_UDP",
+                    ),
+                )
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.SDK_SANDBOX_UID,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "TPROXY_SDK_SANDBOX_UDP",
                     ),
                 )
                 assertEquals(
@@ -179,7 +209,16 @@ class LiveKernelRoutingLeakTest {
 
                 val interceptedTags = env.tproxyPackets().map { it.tag }.toSet()
                 val leakedToIsp = env.ispPackets()
-                assertEquals(setOf("TPROXY_APP_TCP", "TPROXY_NETD_DNS53"), interceptedTags)
+                assertEquals(
+                    setOf(
+                        "TPROXY_APP_TCP",
+                        "TPROXY_WORK_PROFILE_TCP",
+                        "TPROXY_PRIVATE_SPACE_UDP",
+                        "TPROXY_SDK_SANDBOX_UDP",
+                        "TPROXY_NETD_DNS53",
+                    ),
+                    interceptedTags,
+                )
                 assertTrue("Expected zero leaked packets at ISP (including TCP TIME_WAIT), got $leakedToIsp", leakedToIsp.isEmpty())
 
                 // Meanwhile, explicitly bypassed UIDs still establish and close direct TCP cleanly.

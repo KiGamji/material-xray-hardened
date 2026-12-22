@@ -42,4 +42,20 @@ class ProfileNameParsingTest {
         assertEquals("Shelter", normalizeProfileDisplayName("Shelter - profile", workProfile = true))
         assertEquals("Profile", normalizeProfileDisplayName("Profile", workProfile = true))
     }
+
+    @Test
+    fun `parses all user profile IDs including nameless Private Space and OEM dual-app profiles`() {
+        val output = """
+            Users:
+                UserInfo{0:Owner:c13} running
+                UserInfo{10:Work profile:1030} running
+                UserInfo{95::40001000}
+                UserInfo{999:XSpace:8000010} running
+        """.trimIndent()
+
+        assertEquals(setOf(0, 10, 95, 999), parseSystemUserIds(output))
+        assertEquals(10, parseUserHandleIdentifier("UserHandle{10}"))
+        assertEquals(95, parseUserHandleIdentifier("UserHandle{95}"))
+        assertNull(parseUserHandleIdentifier("UserHandle{-10000}"))
+    }
 }
