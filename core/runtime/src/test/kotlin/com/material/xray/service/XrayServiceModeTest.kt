@@ -51,7 +51,38 @@ class XrayServiceModeTest {
         )
         assertFalse(shouldFallbackFromRootToVpnService(interactiveConnect = false, vpnPermissionGranted = true))
         assertFalse(shouldFallbackFromRootToVpnService(interactiveConnect = true, vpnPermissionGranted = false))
+        assertFalse(
+            shouldFallbackFromRootToVpnService(
+                interactiveConnect = true,
+                vpnPermissionGranted = true,
+                blockConnectionsWithoutVpn = true,
+            ),
+        )
         assertTrue(shouldFallbackFromRootToVpnService(interactiveConnect = true, vpnPermissionGranted = true))
+        assertTrue(
+            shouldEnforcePersistentRootLockdown(
+                useRootService = true,
+                deviceTunnel = true,
+                blockConnectionsWithoutVpn = true,
+                alwaysOnVpn = false,
+            ),
+        )
+        assertFalse(
+            shouldEnforcePersistentRootLockdown(
+                useRootService = true,
+                deviceTunnel = true,
+                blockConnectionsWithoutVpn = false,
+                alwaysOnVpn = false,
+            ),
+        )
+        assertFalse(
+            shouldEnforcePersistentRootLockdown(
+                useRootService = true,
+                deviceTunnel = false,
+                blockConnectionsWithoutVpn = true,
+                alwaysOnVpn = false,
+            ),
+        )
     }
 
     @Test

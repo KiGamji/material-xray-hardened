@@ -19,7 +19,7 @@ The first time you connect, the app lists what it still needs before Android ask
 | **Android VPN slot** | ⚠️ Occupied, and easily detected by other apps. | ✅ Free. Can coexist with other VPNs like Tailscale. |
 | **Per-app control** | ✅ Proxy or bypass per app. | ✅ Proxy or bypass per app, **plus** a specific server per app. |
 | **Hotspot and tethering** | ⚠️ Tethered clients are not tunneled. | ✅ Can tunnel tethered clients. |
-| **Always-on VPN** | ✅ Supported. | ⚠️ Turning on Android's always-on VPN switches the app to rootless mode. |
+| **Always-on VPN** | ✅ Supported. | ⚠️ Turning on Android's always-on VPN switches the app to rootless mode. Root mode instead keeps active sessions fail-closed in the kernel and offers **Block connections without VPN** for 24/7 lockdown. |
 | **Auto-connect after reboot** | ✅ Supported. | ✅ Supported. |
 | **Switching networks** | ✅ Restarts Xray on the new network. The VPN stays up meanwhile, so apps wait instead of going out directly. | ✅ Retargets routing to the new network, restarting Xray when its DNS changes. |
 | **If Android kills the app** | ⚠️ The proxy stops too. Always-on VPN can restart it. | ✅ The proxy process keeps running on its own. |

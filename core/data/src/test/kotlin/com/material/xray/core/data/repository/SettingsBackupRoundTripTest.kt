@@ -228,6 +228,7 @@ class SettingsBackupRoundTripTest {
             "xray_gomaxprocs" to 2,
             "passive_health_monitoring_enabled" to false,
             "auto_connect" to true,
+            "block_connections_without_vpn" to true,
             "bypass_lan" to false,
             "bypass_captive_portal" to false,
             "tunnel_tethered_clients" to true,

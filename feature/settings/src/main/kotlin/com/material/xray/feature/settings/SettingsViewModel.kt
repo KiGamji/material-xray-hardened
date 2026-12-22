@@ -262,12 +262,26 @@ class SettingsViewModel(
     fun setBypassLan(enabled: Boolean) = viewModelScope.launch {
         if (enabled == currentSettings().bypassLan) return@launch
         settingsRepo.setBypassLan(enabled)
-        reloadActiveConnectionIfConnected()
+        if (connectionState.value is ConnectionState.Disconnected &&
+            currentSettings().useRootService &&
+            currentSettings().blockConnectionsWithoutVpn
+        ) {
+            XrayService.syncRootLockdown(context)
+        } else {
+            reloadActiveConnectionIfConnected()
+        }
     }
     fun setBypassCaptivePortal(enabled: Boolean) = viewModelScope.launch {
         if (enabled == currentSettings().bypassCaptivePortal) return@launch
         settingsRepo.setBypassCaptivePortal(enabled)
-        reloadActiveConnectionIfConnected()
+        if (connectionState.value is ConnectionState.Disconnected &&
+            currentSettings().useRootService &&
+            currentSettings().blockConnectionsWithoutVpn
+        ) {
+            XrayService.syncRootLockdown(context)
+        } else {
+            reloadActiveConnectionIfConnected()
+        }
     }
     fun setTunnelTetheredClients(enabled: Boolean) = viewModelScope.launch {
         if (enabled == currentSettings().tunnelTetheredClients) return@launch
@@ -277,7 +291,19 @@ class SettingsViewModel(
     fun setDeviceTunnel(enabled: Boolean) = viewModelScope.launch {
         if (enabled == currentSettings().deviceTunnel) return@launch
         settingsRepo.setDeviceTunnel(enabled)
-        reloadActiveConnectionIfConnected(includeWaitingForNetwork = !enabled)
+        if (connectionState.value is ConnectionState.Disconnected &&
+            currentSettings().useRootService &&
+            currentSettings().blockConnectionsWithoutVpn
+        ) {
+            XrayService.syncRootLockdown(context)
+        } else {
+            reloadActiveConnectionIfConnected(includeWaitingForNetwork = !enabled)
+        }
+    }
+
+    fun setBlockConnectionsWithoutVpn(enabled: Boolean) = viewModelScope.launch {
+        if (enabled == currentSettings().blockConnectionsWithoutVpn) return@launch
+        settingsRuntimeManager.setBlockConnectionsWithoutVpn(enabled)
     }
     fun setLocalProxyEnabled(enabled: Boolean) = viewModelScope.launch {
         if (enabled == currentSettings().localProxyEnabled) return@launch

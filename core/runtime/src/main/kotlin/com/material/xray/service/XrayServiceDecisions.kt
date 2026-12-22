@@ -14,7 +14,15 @@ internal fun shouldUseRootService(
 internal fun shouldFallbackFromRootToVpnService(
     interactiveConnect: Boolean,
     vpnPermissionGranted: Boolean,
-): Boolean = interactiveConnect && vpnPermissionGranted
+    blockConnectionsWithoutVpn: Boolean = false,
+): Boolean = interactiveConnect && vpnPermissionGranted && !blockConnectionsWithoutVpn
+
+internal fun shouldEnforcePersistentRootLockdown(
+    useRootService: Boolean,
+    deviceTunnel: Boolean,
+    blockConnectionsWithoutVpn: Boolean,
+    alwaysOnVpn: Boolean,
+): Boolean = useRootService && (deviceTunnel && blockConnectionsWithoutVpn) && !alwaysOnVpn
 
 /**
  * Whether a root-managed runtime may still be installed and has to be cleaned before connecting.

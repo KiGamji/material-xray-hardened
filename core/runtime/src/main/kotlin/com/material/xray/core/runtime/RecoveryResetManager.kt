@@ -3,6 +3,8 @@ package com.material.xray.core.runtime
 import android.content.Context
 import com.material.xray.core.common.connection.ConnectionStateCoordinator
 import com.material.xray.core.connection.VPN_SERVICE_INTERFACE_LABEL
+import com.material.xray.core.connection.routing.RootKillSwitch
+import com.material.xray.core.data.repository.SettingsRepository
 import com.material.xray.core.model.ConnectionState
 import com.material.xray.core.root.RootShell
 import com.material.xray.core.xray.XrayStateReadResult
@@ -21,6 +23,7 @@ class RecoveryResetManager(
     private val stateCoordinator: ConnectionStateCoordinator,
     private val rootShell: RootShell,
     private val rootlessOrphanStopper: RootlessOrphanStopper,
+    private val settingsRepository: SettingsRepository,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     suspend fun prepareForReset(): Boolean {
@@ -35,10 +38,23 @@ class RecoveryResetManager(
         return withContext(ioDispatcher) {
             val recorded = appStateFile(context).readResult()
             when (rootCleanupDecision(recorded)) {
-                RootCleanupDecision.None -> if (recorded is XrayStateReadResult.Present) {
-                    rootlessOrphanStopper.stop(recorded.state.xrayPid)
-                } else {
-                    true
+                RootCleanupDecision.None -> {
+                    if (recorded is XrayStateReadResult.Present) {
+                        rootlessOrphanStopper.stop(recorded.state.xrayPid)
+                    }
+                    val hadLockdown = settingsRepository.useRootService.first() &&
+                        settingsRepository.blockConnectionsWithoutVpn.first()
+                    if (hadLockdown || rootShell.isOpen()) {
+                        if (rootShell.open(RootShell.NetworkNamespace.INIT)) {
+                            RootKillSwitch(rootShell).remove()
+                        } else if (hadLockdown) {
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    }
                 }
 
                 RootCleanupDecision.Required -> CleanupManager(context, rootShell).ensureCleanState()

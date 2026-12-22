@@ -569,11 +569,20 @@ class XrayService(
                     lastNotificationContent = null
                     updateNotification()
                 } else {
-                    launchDisconnectCommand()
+                    launchDisconnectCommand(forceClearLockdown = false)
                 }
             }
 
-            ACTION_FORCE_DISCONNECT -> launchDisconnectCommand()
+            ACTION_FORCE_DISCONNECT -> launchDisconnectCommand(forceClearLockdown = true)
+
+            ACTION_SYNC_ROOT_LOCKDOWN -> {
+                startAsForeground(
+                    localizedString(R.string.app_name),
+                    localizedString(R.string.notification_status_starting),
+                    showDisconnectAction = false,
+                )
+                launchConnectionCommand { syncPersistentRootLockdown() }
+            }
 
             ACTION_RELOAD -> {
                 requestReconfiguration(forceFull = true)
@@ -619,20 +628,68 @@ class XrayService(
         return START_STICKY
     }
 
-    private fun launchDisconnectCommand() {
+    private fun launchDisconnectCommand(forceClearLockdown: Boolean = false) {
         alwaysOnRetryJob?.cancel()
         alwaysOnRetryJob = null
         cancelRootSessionRetry()
         cancelWaitingForNetworkRetry()
         launchConnectionCommand {
             rootSessionWanted = false
-            connectionManager.setKeepKillSwitchArmed(false)
+            val keepPersistentLockdown = !forceClearLockdown && isPersistentRootLockdownConfigured()
+            connectionManager.setKeepKillSwitchArmed(keepPersistentLockdown)
+            if (keepPersistentLockdown) {
+                connectionManager.applyRootLockdown(bypassLan = settingsRepo.bypassLan.first())
+            }
             connectionLifecycle.updateActiveConfig(null)
             activePhysicalNetwork = null
             setWaitingForNetworkMarker(false)
             stopProcessWatchdog()
-            connectionManager.disconnect(updateState = true, fastCleanup = true, preserveKillSwitch = false)
+            connectionManager.disconnect(
+                updateState = true,
+                fastCleanup = true,
+                preserveKillSwitch = keepPersistentLockdown,
+            )
+            if (!keepPersistentLockdown && settingsRepo.useRootService.first()) {
+                connectionManager.removeRootLockdown()
+            }
             closeVpnInterface()
+            stopSelf()
+        }
+    }
+
+    private suspend fun isPersistentRootLockdownConfigured(): Boolean = shouldEnforcePersistentRootLockdown(
+        useRootService = settingsRepo.useRootService.first(),
+        deviceTunnel = settingsRepo.deviceTunnel.first(),
+        blockConnectionsWithoutVpn = settingsRepo.blockConnectionsWithoutVpn.first(),
+        alwaysOnVpn = isRunningAlwaysOnVpn(),
+    )
+
+    private suspend fun syncPersistentRootLockdown() {
+        val state = connectionStateCoordinator.state.value
+        val activeSession = state is ConnectionState.Connected ||
+            state is ConnectionState.WaitingForNetwork ||
+            (state is ConnectionState.Error && rootSessionWanted)
+        if (activeSession) {
+            if (connectionManager.isUsingRootRuntime || rootSessionWanted) {
+                connectionManager.setKeepKillSwitchArmed(true)
+                if (state !is ConnectionState.Connected) {
+                    connectionManager.applyRootLockdown(bypassLan = settingsRepo.bypassLan.first())
+                }
+            }
+            return
+        }
+        val enforceLockdown = isPersistentRootLockdownConfigured()
+        connectionManager.setKeepKillSwitchArmed(enforceLockdown)
+        if (enforceLockdown) {
+            if (!connectionManager.applyRootLockdown(bypassLan = settingsRepo.bypassLan.first())) {
+                logBuffer.append(LogSource.APP, "Could not arm persistent root lockdown barrier")
+            } else {
+                logBuffer.append(LogSource.APP, "Persistent root lockdown barrier armed")
+            }
+        } else {
+            connectionManager.removeRootLockdown()
+        }
+        if (state is ConnectionState.Disconnected && activeConfig == null) {
             stopSelf()
         }
     }
@@ -864,9 +921,11 @@ class XrayService(
             false
         }
         if (runtimeSettings.useRootService && !forceVpnService && !rootServiceAvailable) {
+            val blockWithoutVpn = settingsRepo.blockConnectionsWithoutVpn.first()
             val canFallbackToVpn = shouldFallbackFromRootToVpnService(
                 interactiveConnect = interactiveConnectInProgress,
                 vpnPermissionGranted = prepare(this) == null,
+                blockConnectionsWithoutVpn = blockWithoutVpn,
             )
             if (!canFallbackToVpn) {
                 val message = localizedString(R.string.connection_error_root_access_denied)
@@ -1029,13 +1088,18 @@ class XrayService(
 
         val config = loadLastServerConfig()
         if (config == null) {
+            val keepLockdown = isPersistentRootLockdownConfigured()
             val persistedStateResult = withContext(ioDispatcher) { stateFile.readResult() }
             val mayHaveRootRuntime = mayHaveRootRuntime(
                 rootModeConfigured = settingsRepo.useRootService.first(),
                 persistedState = persistedStateResult,
                 isRootShellAvailable = ::isRootShellAvailable,
             )
-            if (mayHaveRootRuntime && !connectionManager.ensureCleanRootRuntime()) return
+            if (mayHaveRootRuntime && !connectionManager.ensureCleanRootRuntime(preserveKillSwitch = keepLockdown)) return
+            if (keepLockdown) {
+                connectionManager.setKeepKillSwitchArmed(true)
+                connectionManager.applyRootLockdown(bypassLan = settingsRepo.bypassLan.first())
+            }
             connectionStateCoordinator.markDisconnected()
             stopSelf()
             return
@@ -1192,7 +1256,14 @@ class XrayService(
     )
 
     private suspend fun reloadAppRoutingOnce(): Boolean {
-        val config = activeConfig ?: return true
+        val config = activeConfig
+        if (config == null) {
+            if (isPersistentRootLockdownConfigured()) {
+                connectionManager.applyRootLockdown(bypassLan = settingsRepo.bypassLan.first())
+            }
+            if (connectionStateCoordinator.state.value is ConnectionState.Disconnected) stopSelf()
+            return true
+        }
         val connectedState = connectionStateCoordinator.state.value as? ConnectionState.Connected
         if (connectedState == null) {
             return reloadActiveConnection()
@@ -1289,6 +1360,10 @@ class XrayService(
             if (restoreWaitingSession && consumeWaitingForNetworkMarker()) {
                 logBuffer.append(LogSource.APP, "Restoring session that was waiting for network")
                 reconnectMissingRuntime(wasRunning = true)?.let { return it }
+            }
+            if (isPersistentRootLockdownConfigured()) {
+                connectionManager.setKeepKillSwitchArmed(true)
+                connectionManager.applyRootLockdown(bypassLan = settingsRepo.bypassLan.first())
             }
             logBuffer.append(LogSource.APP, "No restorable running Xray state was found")
             connectionStateCoordinator.markDisconnected()
@@ -3085,6 +3160,7 @@ class XrayService(
         const val ACTION_SWITCH_SERVER = "com.material.xray.SWITCH_SERVER"
         const val ACTION_DISCONNECT = "com.material.xray.DISCONNECT"
         private const val ACTION_FORCE_DISCONNECT = "com.material.xray.FORCE_DISCONNECT"
+        private const val ACTION_SYNC_ROOT_LOCKDOWN = "com.material.xray.SYNC_ROOT_LOCKDOWN"
         const val ACTION_RELOAD = "com.material.xray.RELOAD"
         const val ACTION_RELOAD_APP_ROUTING = "com.material.xray.RELOAD_APP_ROUTING"
         const val ACTION_RELOAD_XRAY_ROUTING = "com.material.xray.RELOAD_XRAY_ROUTING"
@@ -3186,6 +3262,13 @@ class XrayService(
             ContextCompat.startForegroundService(
                 context,
                 Intent(context, XrayService::class.java).setAction(ACTION_RESTORE_STATUS),
+            )
+        }
+
+        fun syncRootLockdown(context: Context) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, XrayService::class.java).setAction(ACTION_SYNC_ROOT_LOCKDOWN),
             )
         }
     }

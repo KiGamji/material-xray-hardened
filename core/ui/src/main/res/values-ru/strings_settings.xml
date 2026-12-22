@@ -191,6 +191,8 @@
     <string name="settings_unavailable">Недоступно</string>
     <string name="settings_retry_root_access">Повторить</string>
     <string name="settings_auto_connect_on_boot">Подключаться при запуске устройства</string>
+    <string name="settings_block_connections_without_vpn_title">Блокировать соединения без VPN</string>
+    <string name="settings_block_connections_without_vpn_description">Блокировать на уровне ядра весь трафик вне правил обхода даже при отключении и запуске</string>
     <string name="settings_always_on_vpn">Постоянный VPN</string>
     <string name="settings_always_on_vpn_description">Нажмите, чтобы перейти в системные настройки</string>
     <string name="settings_always_on_vpn_root_unavailable">Недоступно при включённом root-сервисе</string>

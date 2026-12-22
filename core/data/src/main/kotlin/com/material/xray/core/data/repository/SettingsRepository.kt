@@ -58,6 +58,7 @@ data class SettingsSnapshot(
     val fakeDnsIpv4Pool: String = FakeDnsSettings.DEFAULT_IPV4_POOL,
     val fakeDnsIpv6Pool: String = FakeDnsSettings.DEFAULT_IPV6_POOL,
     val autoConnect: Boolean,
+    val blockConnectionsWithoutVpn: Boolean = false,
     val useRootService: Boolean,
     val rootConnectionBackend: RootConnectionBackend,
     val bypassLan: Boolean,
@@ -129,6 +130,7 @@ class SettingsRepository(
         val XRAY_GOMAXPROCS = intPreferencesKey("xray_gomaxprocs")
         val PASSIVE_HEALTH_MONITORING_ENABLED = booleanPreferencesKey("passive_health_monitoring_enabled")
         val AUTO_CONNECT = booleanPreferencesKey("auto_connect")
+        val BLOCK_CONNECTIONS_WITHOUT_VPN = booleanPreferencesKey("block_connections_without_vpn")
         val BYPASS_LAN = booleanPreferencesKey("bypass_lan")
         val BYPASS_CAPTIVE_PORTAL = booleanPreferencesKey("bypass_captive_portal")
         val TUNNEL_TETHERED_CLIENTS = booleanPreferencesKey("tunnel_tethered_clients")
@@ -244,6 +246,7 @@ class SettingsRepository(
         prefs[PASSIVE_HEALTH_MONITORING_ENABLED] ?: DEFAULT_PASSIVE_HEALTH_MONITORING_ENABLED
     }
     val autoConnect: Flow<Boolean> = store.data.map { it[AUTO_CONNECT] ?: false }
+    val blockConnectionsWithoutVpn: Flow<Boolean> = store.data.map { it[BLOCK_CONNECTIONS_WITHOUT_VPN] ?: false }
     val bypassLan: Flow<Boolean> = store.data.map { it[BYPASS_LAN] ?: true }
     val bypassCaptivePortal: Flow<Boolean> = store.data.map { it[BYPASS_CAPTIVE_PORTAL] ?: true }
     val tunnelTetheredClients: Flow<Boolean> = store.data.map { it[TUNNEL_TETHERED_CLIENTS] ?: false }
@@ -446,6 +449,7 @@ class SettingsRepository(
             fakeDnsIpv4Pool = FakeDnsSettings.normalizeIpv4Pool(prefs[FAKEDNS_IPV4_POOL]),
             fakeDnsIpv6Pool = FakeDnsSettings.normalizeIpv6Pool(prefs[FAKEDNS_IPV6_POOL]),
             autoConnect = prefs[AUTO_CONNECT] ?: false,
+            blockConnectionsWithoutVpn = prefs[BLOCK_CONNECTIONS_WITHOUT_VPN] ?: false,
             useRootService = prefs[USE_ROOT_SERVICE] ?: false,
             rootConnectionBackend = RootConnectionBackend.fromValue(prefs[ROOT_CONNECTION_BACKEND]),
             bypassLan = prefs[BYPASS_LAN] ?: true,
@@ -579,6 +583,7 @@ class SettingsRepository(
         it[PASSIVE_HEALTH_MONITORING_ENABLED] = enabled
     }
     suspend fun setAutoConnect(enabled: Boolean) = store.edit { it[AUTO_CONNECT] = enabled }
+    suspend fun setBlockConnectionsWithoutVpn(enabled: Boolean) = store.edit { it[BLOCK_CONNECTIONS_WITHOUT_VPN] = enabled }
     suspend fun setBypassLan(enabled: Boolean) = store.edit { it[BYPASS_LAN] = enabled }
     suspend fun setBypassCaptivePortal(enabled: Boolean) = store.edit { it[BYPASS_CAPTIVE_PORTAL] = enabled }
     suspend fun setTunnelTetheredClients(enabled: Boolean) = store.edit { it[TUNNEL_TETHERED_CLIENTS] = enabled }
@@ -926,6 +931,7 @@ class SettingsRepository(
                 ?.toBooleanStrictOrNull()
                 ?.let { prefs[PASSIVE_HEALTH_MONITORING_ENABLED] = it }
             map["auto_connect"]?.let { prefs[AUTO_CONNECT] = it.toBooleanStrictOrNull() ?: false }
+            map["block_connections_without_vpn"]?.toBooleanStrictOrNull()?.let { prefs[BLOCK_CONNECTIONS_WITHOUT_VPN] = it }
             map["bypass_lan"]?.toBooleanStrictOrNull()?.let { prefs[BYPASS_LAN] = it }
             map["bypass_captive_portal"]?.toBooleanStrictOrNull()?.let { prefs[BYPASS_CAPTIVE_PORTAL] = it }
             map["tunnel_tethered_clients"]

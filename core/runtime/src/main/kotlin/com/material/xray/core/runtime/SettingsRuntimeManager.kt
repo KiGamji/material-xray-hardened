@@ -79,13 +79,28 @@ class SettingsRuntimeManager(
     suspend fun setUseRootService(enabled: Boolean): Boolean = rootAccessMutex.withLock {
         if (!enabled) {
             settingsRepository.setUseRootService(false)
-            reloadActiveConnectionIfConnected(includeWaitingForNetwork = true)
+            if (stateCoordinator.state.value is ConnectionState.Disconnected) {
+                XrayService.syncRootLockdown(context)
+            } else {
+                reloadActiveConnectionIfConnected(includeWaitingForNetwork = true)
+            }
             return@withLock true
         }
         if (!checkRootAvailabilityLocked(reloadConnection = true)) return@withLock false
         settingsRepository.setUseRootService(true)
-        reloadActiveConnectionIfConnected()
+        if (stateCoordinator.state.value is ConnectionState.Disconnected && settingsRepository.blockConnectionsWithoutVpn.first()) {
+            XrayService.syncRootLockdown(context)
+        } else {
+            reloadActiveConnectionIfConnected()
+        }
         true
+    }
+
+    suspend fun setBlockConnectionsWithoutVpn(enabled: Boolean) {
+        settingsRepository.setBlockConnectionsWithoutVpn(enabled)
+        if (settingsRepository.useRootService.first()) {
+            XrayService.syncRootLockdown(context)
+        }
     }
 
     suspend fun setRootConnectionBackend(backend: RootConnectionBackend) {

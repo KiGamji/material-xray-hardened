@@ -460,6 +460,7 @@ fun SettingsScreen(
                             onOtherVpnModeChange = viewModel::setOtherVpnMode,
                             onRetryTproxyCompatibility = viewModel::retryTproxyCompatibilityCheck,
                             onAutoConnectChange = viewModel::setAutoConnect,
+                            onBlockConnectionsWithoutVpnChange = viewModel::setBlockConnectionsWithoutVpn,
                             onOpenOemAutostartSettings = viewModel::openOemAutostartSettings,
                         ),
                     )
@@ -1251,6 +1252,7 @@ private data class SettingsServiceActions(
     val onOtherVpnModeChange: (OtherVpnMode) -> Unit,
     val onRetryTproxyCompatibility: () -> Unit,
     val onAutoConnectChange: (Boolean) -> Unit,
+    val onBlockConnectionsWithoutVpnChange: (Boolean) -> Unit,
     val onOpenOemAutostartSettings: () -> Unit,
 )
 
@@ -1384,6 +1386,16 @@ private fun SettingsServiceSection(
             onCheckedChange = actions.onAutoConnectChange,
             enabled = !settings.useRootService || rootServiceActive,
         )
+        AnimatedOptionContent(visible = rootServiceActive) {
+            Spacer(Modifier.height(SettingsItemSpacing))
+            SettingsSwitchRow(
+                title = stringResource(R.string.settings_block_connections_without_vpn_title),
+                description = stringResource(R.string.settings_block_connections_without_vpn_description),
+                checked = settings.blockConnectionsWithoutVpn,
+                onCheckedChange = actions.onBlockConnectionsWithoutVpnChange,
+                enabled = settings.deviceTunnel,
+            )
+        }
         Spacer(Modifier.height(SettingsItemSpacing))
         AlwaysOnVpnSetting(rootServiceActive = rootServiceActive)
         AnimatedOptionContent(visible = settings.autoConnect && oemAutostartGuidance.required && !oemAutostartGuidance.granted) {

@@ -38,6 +38,9 @@ class BootReceiver(
 
     private suspend fun autoConnectIfConfigured(context: Context, action: String?) {
         val autoConnect = settingsRepo.autoConnect.first()
+        val useRootService = settingsRepo.useRootService.first()
+        val deviceTunnel = settingsRepo.deviceTunnel.first()
+        val enforceRootLockdown = useRootService && deviceTunnel && settingsRepo.blockConnectionsWithoutVpn.first()
         val hasRecordedRuntime = action == Intent.ACTION_MY_PACKAGE_REPLACED &&
             appStateFile(context).readResult() !is XrayStateReadResult.Absent
         val recoverAfterReplacement = shouldRecoverAfterPackageReplacement(
@@ -45,9 +48,12 @@ class BootReceiver(
             autoConnect = autoConnect,
             hasRecordedRuntime = hasRecordedRuntime,
         )
-        if (!autoConnect && !recoverAfterReplacement) return
+        if (!autoConnect && !recoverAfterReplacement) {
+            if (enforceRootLockdown) XrayService.syncRootLockdown(context)
+            return
+        }
 
-        val needsVpnConsent = settingsRepo.deviceTunnel.first() && !settingsRepo.useRootService.first()
+        val needsVpnConsent = deviceTunnel && !useRootService
         val vpnPermissionGranted = !needsVpnConsent || VpnService.prepare(context) == null
         if (!vpnPermissionGranted) return
 
