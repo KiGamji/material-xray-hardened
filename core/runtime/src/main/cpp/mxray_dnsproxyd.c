@@ -11,16 +11,18 @@
 // /dev/socket/dnsproxyd in PID 1's mount namespace. A lightweight supervisor parent watches the
 // worker child and unconditionally detaches the mount on SIGTERM, SIGINT, or unexpected worker exit.
 //
-// For bypassed UIDs, MaterialXray itself, non-app system UIDs, single-label names, numeric IPs,
-// other-VPN netIds, or unsupported commands, connections are spliced transparently to real netd.
-// For proxied app UIDs, getaddrinfo, resnsend, and gethostbyname are answered via Xray's loopback
-// UDP DNS inbound (127.0.0.1:<port>).
+// For bypassed UIDs, MaterialXray itself, non-app system UIDs (unless explicitly routed),
+// allowed local/bypass hostnames, numeric IPs, or other-VPN netIds, connections are spliced
+// transparently to real netd. Unknown or malformed commands from proxied UIDs fail closed.
+// For proxied UIDs, getaddrinfo, resnsend, and gethostbyname are answered via Xray's loopback
+// UDP DNS inbound (127.0.0.1:<port>), while non-loopback gethostbyaddr fails closed.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -62,15 +64,22 @@
 #define APP_ID_MIN 10000U
 #define APP_ID_MAX 99999U
 
+#ifndef REAL_DNSPROXYD
 #define REAL_DNSPROXYD "/dev/socket/dnsproxyd"
+#endif
+#ifndef LEGACY_SAVED_REAL_DNSPROXYD
 #define LEGACY_SAVED_REAL_DNSPROXYD "/dev/socket/.mxray_real_dnsproxyd"
+#endif
+#ifndef PROXY_DNSPROXYD
 #define PROXY_DNSPROXYD "/dev/socket/.mxray_proxy_dnsproxyd"
+#endif
 #define DEFAULT_SECONTEXT "u:object_r:dnsproxyd_socket:s0"
 
 #define DNS_PROXY_QUERY_RESULT 222
 #define DNS_PROXY_OPERATION_FAILED 401
 
 #define MAX_CMD_LEN 4096
+#define MAX_CMD_TOKENS 24
 #define MAX_DNS_PACKET 4096
 #define MAX_IPS_PER_FAMILY 32
 #define MAX_CONCURRENT_CONNS 128
@@ -83,12 +92,29 @@
 #define DNS_TYPE_A 1
 #define DNS_TYPE_CNAME 5
 #define DNS_TYPE_AAAA 28
+#define DNS_TYPE_SVCB 64
+#define DNS_TYPE_HTTPS 65
 #define DNS_CLASS_IN 1
+
+typedef enum {
+    MODE_PASSTHROUGH = 0,
+    MODE_PROXY = 1,
+    MODE_BLOCK = 2,
+} uid_policy_mode_t;
+
+typedef enum {
+    CMD_HANDLED = 0,
+    CMD_BYPASS_NETD = 1,
+    CMD_REJECT = 2,
+} cmd_action_t;
 
 typedef struct {
     int active;
     uint16_t port;
     int ipv6;
+    int bypass_lan;
+    int fakedns;
+    int block_while_inactive;
     uint32_t app_uid;
     uint32_t other_vpn_netid;
     uint32_t *profiles;
@@ -97,36 +123,58 @@ typedef struct {
     size_t bypass_count;
     uint32_t *block_uids;
     size_t block_count;
+    uint32_t *force_uids;
+    size_t force_count;
 } policy_t;
 
 typedef struct {
-    int is_proxied;
-    int is_blocked;
+    uid_policy_mode_t mode;
     uint16_t port;
     int ipv6;
+    int bypass_lan;
+    int fakedns;
     uint32_t other_vpn_netid;
 } conn_policy_t;
 
 static pthread_rwlock_t g_policy_lock = PTHREAD_RWLOCK_INITIALIZER;
+static pthread_mutex_t g_reload_mutex = PTHREAD_MUTEX_INITIALIZER;
 static policy_t g_policy = {0};
+static int g_policy_loaded = 0;
+static dev_t g_policy_dev = 0;
+static ino_t g_policy_ino = 0;
+static off_t g_policy_size = 0;
+static struct timespec g_policy_mtim = {0, 0};
 static const char *g_policy_path = NULL;
 static gid_t g_dnsproxyd_gid = AID_INET;
 static dev_t g_proxy_dev = 0;
 static ino_t g_proxy_ino = 0;
+static int g_sig_pipe[2] = {-1, -1};
 
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_reload = 0;
 static atomic_int g_active_workers = 0;
 static atomic_uint g_dns_txid = 1;
 
+static void wake_signal_pipe(void) {
+    int saved_errno = errno;
+    if (g_sig_pipe[1] >= 0) {
+        const char b = '!';
+        ssize_t ignored = write(g_sig_pipe[1], &b, 1);
+        (void) ignored;
+    }
+    errno = saved_errno;
+}
+
 static void on_stop_signal(int sig) {
     (void) sig;
     g_stop = 1;
+    wake_signal_pipe();
 }
 
 static void on_reload_signal(int sig) {
     (void) sig;
     g_reload = 1;
+    wake_signal_pipe();
 }
 
 static int install_signal_handlers(void) {
@@ -318,6 +366,7 @@ static void free_policy(policy_t *p) {
     free(p->profiles);
     free(p->bypass_uids);
     free(p->block_uids);
+    free(p->force_uids);
     memset(p, 0, sizeof(*p));
 }
 
@@ -340,11 +389,17 @@ static int load_policy_from_file(const char *path) {
         return -1;
     }
 
+    struct stat st;
+    int has_stat = (fstat(fileno(f), &st) == 0);
+
     policy_t next;
     memset(&next, 0, sizeof(next));
+    next.bypass_lan = 1;
+    next.fakedns = 1;
     size_t prof_cap = 0;
     size_t bypass_cap = 0;
     size_t block_cap = 0;
+    size_t force_cap = 0;
     char line[256];
     int ok = 1;
 
@@ -371,6 +426,12 @@ static int load_policy_from_file(const char *path) {
             next.port = (parsed > 0 && parsed <= 65535UL) ? (uint16_t) parsed : 0;
         } else if (strcmp(key, "ipv6") == 0) {
             next.ipv6 = parsed != 0 ? 1 : 0;
+        } else if (strcmp(key, "bypass_lan") == 0) {
+            next.bypass_lan = parsed != 0 ? 1 : 0;
+        } else if (strcmp(key, "fakedns") == 0) {
+            next.fakedns = parsed != 0 ? 1 : 0;
+        } else if (strcmp(key, "block_while_inactive") == 0) {
+            next.block_while_inactive = parsed != 0 ? 1 : 0;
         } else if (strcmp(key, "app_uid") == 0) {
             next.app_uid = (uint32_t) parsed;
         } else if (strcmp(key, "other_vpn_netid") == 0) {
@@ -387,6 +448,11 @@ static int load_policy_from_file(const char *path) {
             }
         } else if (strcmp(key, "block") == 0) {
             if (append_u32(&next.block_uids, &next.block_count, &block_cap, (uint32_t) parsed) < 0) {
+                ok = 0;
+                break;
+            }
+        } else if (strcmp(key, "force") == 0) {
+            if (append_u32(&next.force_uids, &next.force_count, &force_cap, (uint32_t) parsed) < 0) {
                 ok = 0;
                 break;
             }
@@ -408,43 +474,86 @@ static int load_policy_from_file(const char *path) {
     if (next.block_count > 1) {
         qsort(next.block_uids, next.block_count, sizeof(uint32_t), cmp_u32);
     }
+    if (next.force_count > 1) {
+        qsort(next.force_uids, next.force_count, sizeof(uint32_t), cmp_u32);
+    }
 
     pthread_rwlock_wrlock(&g_policy_lock);
     policy_t old = g_policy;
     g_policy = next;
+    if (has_stat) {
+        g_policy_loaded = 1;
+        g_policy_dev = st.st_dev;
+        g_policy_ino = st.st_ino;
+        g_policy_size = st.st_size;
+        g_policy_mtim = st.st_mtim;
+    }
     pthread_rwlock_unlock(&g_policy_lock);
     free_policy(&old);
     return 0;
 }
 
+static void maybe_reload_policy(void) {
+    if (g_policy_path == NULL) return;
+    struct stat st;
+    int stat_ok = (stat(g_policy_path, &st) == 0);
+    if (!stat_ok && !g_reload) return;
+
+    pthread_rwlock_rdlock(&g_policy_lock);
+    int unchanged = !g_reload &&
+        stat_ok &&
+        g_policy_loaded &&
+        st.st_dev == g_policy_dev &&
+        st.st_ino == g_policy_ino &&
+        st.st_size == g_policy_size &&
+        st.st_mtim.tv_sec == g_policy_mtim.tv_sec &&
+        st.st_mtim.tv_nsec == g_policy_mtim.tv_nsec;
+    pthread_rwlock_unlock(&g_policy_lock);
+    if (unchanged) return;
+
+    pthread_mutex_lock(&g_reload_mutex);
+    g_reload = 0;
+    load_policy_from_file(g_policy_path);
+    pthread_mutex_unlock(&g_reload_mutex);
+}
+
 static conn_policy_t snapshot_policy_for_uid(uint32_t uid) {
+    maybe_reload_policy();
     conn_policy_t snap = {0};
     pthread_rwlock_rdlock(&g_policy_lock);
     snap.port = g_policy.port;
     snap.ipv6 = g_policy.ipv6;
+    snap.bypass_lan = g_policy.bypass_lan;
+    snap.fakedns = g_policy.fakedns;
     snap.other_vpn_netid = g_policy.other_vpn_netid;
+    snap.mode = MODE_PASSTHROUGH;
 
-    int proxied = 0;
-    int blocked = 0;
     if (uid != g_policy.app_uid) {
-        uint32_t app_id = uid % PER_USER_RANGE;
-        uint32_t profile_id = uid / PER_USER_RANGE;
-        if (app_id >= APP_ID_MIN && app_id <= APP_ID_MAX) {
-            int in_profile = g_policy.profile_count > 0 &&
-                bsearch(&profile_id, g_policy.profiles, g_policy.profile_count, sizeof(uint32_t), cmp_u32) != NULL;
-            if (in_profile) {
-                blocked = g_policy.block_count > 0 &&
-                    bsearch(&uid, g_policy.block_uids, g_policy.block_count, sizeof(uint32_t), cmp_u32) != NULL;
-                if (!blocked && g_policy.active) {
-                    int bypassed = g_policy.bypass_count > 0 &&
-                        bsearch(&uid, g_policy.bypass_uids, g_policy.bypass_count, sizeof(uint32_t), cmp_u32) != NULL;
-                    if (!bypassed && g_policy.port > 0) proxied = 1;
+        int blocked = g_policy.block_count > 0 &&
+            bsearch(&uid, g_policy.block_uids, g_policy.block_count, sizeof(uint32_t), cmp_u32) != NULL;
+        if (blocked) {
+            snap.mode = MODE_BLOCK;
+        } else {
+            int bypassed = g_policy.bypass_count > 0 &&
+                bsearch(&uid, g_policy.bypass_uids, g_policy.bypass_count, sizeof(uint32_t), cmp_u32) != NULL;
+            if (!bypassed) {
+                uint32_t app_id = uid % PER_USER_RANGE;
+                uint32_t profile_id = uid / PER_USER_RANGE;
+                int in_app_profile = (app_id >= APP_ID_MIN && app_id <= APP_ID_MAX) &&
+                    g_policy.profile_count > 0 &&
+                    bsearch(&profile_id, g_policy.profiles, g_policy.profile_count, sizeof(uint32_t), cmp_u32) != NULL;
+                int forced_uid = g_policy.force_count > 0 &&
+                    bsearch(&uid, g_policy.force_uids, g_policy.force_count, sizeof(uint32_t), cmp_u32) != NULL;
+                if (in_app_profile || forced_uid) {
+                    if (g_policy.active && g_policy.port > 0) {
+                        snap.mode = MODE_PROXY;
+                    } else if (!g_policy.active && g_policy.block_while_inactive) {
+                        snap.mode = MODE_BLOCK;
+                    }
                 }
             }
         }
     }
-    snap.is_proxied = proxied;
-    snap.is_blocked = blocked;
     pthread_rwlock_unlock(&g_policy_lock);
     return snap;
 }
@@ -636,23 +745,48 @@ static void splice_to_real_netd(
 static int is_ip_literal(const char *host) {
     struct in_addr v4;
     struct in6_addr v6;
-    if (strchr(host, '%') != NULL) return 1;
+    if (strchr(host, '%') != NULL) {
+        char stripped[INET6_ADDRSTRLEN];
+        const char *pct = strchr(host, '%');
+        size_t prefix_len = (size_t) (pct - host);
+        if (prefix_len == 0 || prefix_len >= sizeof(stripped)) return 0;
+        memcpy(stripped, host, prefix_len);
+        stripped[prefix_len] = '\0';
+        return inet_pton(AF_INET6, stripped, &v6) == 1;
+    }
     if (inet_pton(AF_INET, host, &v4) == 1) return 1;
     if (inet_pton(AF_INET6, host, &v6) == 1) return 1;
     return 0;
 }
 
-static int should_bypass_hostname(const char *host) {
+static int is_loopback_literal(const char *host) {
+    if (host == NULL || host[0] == '\0') return 0;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, host, &v4) == 1) {
+        return (ntohl(v4.s_addr) >> 24) == 127;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, host, &v6) == 1) {
+        return IN6_IS_ADDR_LOOPBACK(&v6);
+    }
+    return 0;
+}
+
+static int should_bypass_hostname(const char *host, int allow_lan_names) {
     if (host == NULL || host[0] == '\0' || strcmp(host, "^") == 0) return 1;
     size_t len = strlen(host);
     while (len > 0 && host[len - 1] == '.') len--;
-    if (len == 0 || len > 253) return 1;
-    // Single-label names (localhost, LAN hosts, MagicDNS short names) need netd search domains / hosts.
-    if (memchr(host, '.', len) == NULL) return 1;
+    if (len == 0) return 1;
+    if (len > 253) return 0;
     if (is_ip_literal(host)) return 1;
+    if (len == 9 && strncasecmp(host, "localhost", 9) == 0) return 1;
     if (len >= 10 && strncasecmp(host + len - 10, ".localhost", 10) == 0) return 1;
-    // Leave RFC 6762 mDNS names with Android's resolver instead of forwarding to unicast DNS.
-    if (len >= 6 && strncasecmp(host + len - 6, ".local", 6) == 0) return 1;
+    if (allow_lan_names) {
+        // Single-label names (LAN hosts, MagicDNS short names) need netd search domains / hosts.
+        if (memchr(host, '.', len) == NULL) return 1;
+        // Leave RFC 6762 mDNS names with Android's resolver instead of forwarding to unicast DNS.
+        if (len >= 6 && strncasecmp(host + len - 6, ".local", 6) == 0) return 1;
+    }
     return 0;
 }
 
@@ -883,6 +1017,11 @@ static int exchange_raw_dns_udp(uint16_t port, const uint8_t *query, size_t quer
         ssize_t n = recv(fd, ans, ans_cap, 0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            if (errno == ECONNREFUSED && !retried) {
+                retried = 1;
+                poll(NULL, 0, 50);
+                if (send(fd, query, query_len, 0) >= 0) continue;
+            }
             int err = errno;
             close(fd);
             return -err;
@@ -983,10 +1122,18 @@ static void query_host_via_xray(uint16_t port, const char *host, int want_v4, in
                 ssize_t n = recv(fds[i], reply, sizeof(reply), 0);
                 if (n > 0) {
                     parse_dns_answer(reply, (size_t) n, txids[i], res);
-                } else if (n < 0) {
-                    res->saw_timeout = 1;
+                    done[i] = 1;
+                } else if (n < 0 && errno == ECONNREFUSED && !retried[i]) {
+                    retried[i] = 1;
+                    poll(NULL, 0, 50);
+                    if (send(fds[i], queries[i], (size_t) query_lens[i], 0) < 0) {
+                        res->saw_timeout = 1;
+                        done[i] = 1;
+                    }
+                } else {
+                    if (n < 0) res->saw_timeout = 1;
+                    done[i] = 1;
                 }
-                done[i] = 1;
             }
         }
     }
@@ -1017,14 +1164,17 @@ static int send_addrinfo_entry(
     return send_len_and_data(client_fd, 0, "");
 }
 
-// Returns 1 if handled, 0 if caller should splice to real netd.
-static int handle_getaddrinfo(
+static cmd_action_t handle_getaddrinfo(
     int client_fd,
     const conn_policy_t *policy,
     char **tokens,
     int token_count
 ) {
-    if (token_count != 8) return 0;
+    if (token_count < 8) {
+        int32_t rv = EAI_FAIL;
+        send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, &rv, sizeof(rv));
+        return CMD_HANDLED;
+    }
     const char *host = tokens[1];
     const char *serv = tokens[2];
     int ai_flags = (int) strtol(tokens[3], NULL, 10);
@@ -1033,20 +1183,37 @@ static int handle_getaddrinfo(
     int ai_protocol = (int) strtol(tokens[6], NULL, 10);
     uint32_t netid = (uint32_t) strtoul(tokens[7], NULL, 10);
 
-    if (ai_flags & (AI_NUMERICHOST | AI_PASSIVE)) return 0;
-    if (ai_family != AF_UNSPEC && ai_family != AF_INET && ai_family != AF_INET6) return 0;
-    if (policy->other_vpn_netid != 0 && (netid & 0xffffU) == policy->other_vpn_netid) return 0;
-    if (should_bypass_hostname(host)) return 0;
+    if (policy->other_vpn_netid != 0 && (netid & 0xffffU) == policy->other_vpn_netid) {
+        return CMD_BYPASS_NETD;
+    }
+    int allow_lan = policy->bypass_lan || policy->other_vpn_netid != 0;
+    if (should_bypass_hostname(host, allow_lan)) {
+        return CMD_BYPASS_NETD;
+    }
+    if (ai_flags & AI_NUMERICHOST) {
+        int32_t rv = EAI_NONAME;
+        send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, &rv, sizeof(rv));
+        return CMD_HANDLED;
+    }
+    if (ai_family != AF_UNSPEC && ai_family != AF_INET && ai_family != AF_INET6) {
+        int32_t rv = EAI_FAMILY;
+        send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, &rv, sizeof(rv));
+        return CMD_HANDLED;
+    }
 
     uint16_t port = 0;
-    if (parse_service_port(serv, &port) < 0) return 0;
+    if (parse_service_port(serv, &port) < 0) {
+        int32_t rv = EAI_SERVICE;
+        send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, &rv, sizeof(rv));
+        return CMD_HANDLED;
+    }
 
     int want_v4 = (ai_family == AF_UNSPEC || ai_family == AF_INET);
     int want_v6 = (ai_family == AF_UNSPEC || ai_family == AF_INET6) && policy->ipv6;
     if (!want_v4 && !want_v6) {
         int32_t rv = EAI_NODATA;
         send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, &rv, sizeof(rv));
-        return 1;
+        return CMD_HANDLED;
     }
 
     dns_result_t res;
@@ -1055,7 +1222,7 @@ static int handle_getaddrinfo(
     if (res.v4_count == 0 && res.v6_count == 0) {
         int32_t rv = res.saw_timeout ? EAI_AGAIN : EAI_NODATA;
         send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, &rv, sizeof(rv));
-        return 1;
+        return CMD_HANDLED;
     }
 
     int socktypes[2];
@@ -1086,7 +1253,7 @@ static int handle_getaddrinfo(
         canon = (res.canon[0] != '\0') ? res.canon : host;
     }
 
-    if (send_code(client_fd, DNS_PROXY_QUERY_RESULT) < 0) return 1;
+    if (send_code(client_fd, DNS_PROXY_QUERY_RESULT) < 0) return CMD_HANDLED;
 
     int sent_canon = 0;
     for (int c = 0; c < combo_count; c++) {
@@ -1105,7 +1272,7 @@ static int handle_getaddrinfo(
                     sizeof(sin6),
                     sent_canon ? NULL : canon
                 ) < 0) {
-                return 1;
+                return CMD_HANDLED;
             }
             sent_canon = 1;
         }
@@ -1124,13 +1291,13 @@ static int handle_getaddrinfo(
                     sizeof(sin4),
                     sent_canon ? NULL : canon
                 ) < 0) {
-                return 1;
+                return CMD_HANDLED;
             }
             sent_canon = 1;
         }
     }
     send_be32(client_fd, 0);
-    return 1;
+    return CMD_HANDLED;
 }
 
 static int b64_val(unsigned char c) {
@@ -1162,68 +1329,134 @@ static int base64_decode(const char *src, uint8_t *dst, size_t dst_cap) {
     return (int) out_len;
 }
 
-static int handle_resnsend(
+static int synthesize_empty_dns_response(
+    const uint8_t *query,
+    size_t question_end,
+    uint8_t *ans,
+    size_t ans_cap
+) {
+    if (question_end < 16 || question_end > ans_cap) return -1;
+    memcpy(ans, query, question_end);
+    ans[2] = (uint8_t) (0x80U | (query[2] & 0x01U)); // QR=1, preserve RD.
+    ans[3] = 0x80U; // RA=1, RCODE=0 (NOERROR).
+    ans[4] = 0x00U;
+    ans[5] = 0x01U; // QDCOUNT=1.
+    ans[6] = 0x00U;
+    ans[7] = 0x00U; // ANCOUNT=0 (NODATA).
+    ans[8] = 0x00U;
+    ans[9] = 0x00U; // NSCOUNT=0.
+    ans[10] = 0x00U;
+    ans[11] = 0x00U; // ARCOUNT=0.
+    return (int) question_end;
+}
+
+static cmd_action_t handle_resnsend(
     int client_fd,
     const conn_policy_t *policy,
     char **tokens,
     int token_count
 ) {
-    if (token_count != 4) return 0;
+    if (token_count < 4) {
+        send_be32(client_fd, (uint32_t) (-EINVAL));
+        return CMD_HANDLED;
+    }
     uint32_t netid = (uint32_t) strtoul(tokens[1], NULL, 10);
-    if (policy->other_vpn_netid != 0 && (netid & 0xffffU) == policy->other_vpn_netid) return 0;
+    if (policy->other_vpn_netid != 0 && (netid & 0xffffU) == policy->other_vpn_netid) {
+        return CMD_BYPASS_NETD;
+    }
 
     uint8_t query[MAX_DNS_PACKET];
     int query_len = base64_decode(tokens[3], query, sizeof(query));
     if (query_len < 12) {
         send_be32(client_fd, (uint32_t) (-EINVAL));
-        return 1;
+        return CMD_HANDLED;
     }
 
-    // Bypass single-label or .localhost questions to real netd so LAN/MagicDNS short names work.
+    uint16_t qdcount = (uint16_t) ((query[4] << 8) | query[5]);
+    size_t qname_end = 0;
     char qname[256];
-    if (decode_dns_name(query, (size_t) query_len, 12, qname, sizeof(qname)) == 0 &&
-        should_bypass_hostname(qname)) {
-        return 0;
+    if (qdcount == 0 ||
+        decode_dns_name(query, (size_t) query_len, 12, qname, sizeof(qname)) < 0 ||
+        skip_dns_name(query, (size_t) query_len, 12, &qname_end) < 0 ||
+        qname_end + 4 > (size_t) query_len) {
+        send_be32(client_fd, (uint32_t) (-EINVAL));
+        return CMD_HANDLED;
+    }
+
+    int allow_lan = policy->bypass_lan || policy->other_vpn_netid != 0;
+    if (should_bypass_hostname(qname, allow_lan)) {
+        return CMD_BYPASS_NETD;
+    }
+
+    uint16_t qtype = (uint16_t) ((query[qname_end] << 8) | query[qname_end + 1]);
+    uint16_t qclass = (uint16_t) ((query[qname_end + 2] << 8) | query[qname_end + 3]);
+    size_t question_end = qname_end + 4;
+
+    // Synthesize instant NOERROR NODATA for SVCB/HTTPS (types 64/65) under FakeDNS so clients
+    // never connect directly to ipv4hint/ipv6hint real IPs, and for AAAA when IPv6 is disabled.
+    if (qdcount == 1 && qclass == DNS_CLASS_IN &&
+        ((policy->fakedns && (qtype == DNS_TYPE_SVCB || qtype == DNS_TYPE_HTTPS)) ||
+         (!policy->ipv6 && qtype == DNS_TYPE_AAAA))) {
+        uint8_t nodata[MAX_DNS_PACKET];
+        int nodata_len = synthesize_empty_dns_response(query, question_end, nodata, sizeof(nodata));
+        if (nodata_len < 12) {
+            send_be32(client_fd, (uint32_t) (-EIO));
+            return CMD_HANDLED;
+        }
+        if (send_be32(client_fd, 0) < 0) return CMD_HANDLED;
+        send_len_and_data(client_fd, (uint32_t) nodata_len, nodata);
+        return CMD_HANDLED;
     }
 
     uint8_t ans[MAX_DNS_PACKET];
     int ans_len = exchange_raw_dns_udp(policy->port, query, (size_t) query_len, ans, sizeof(ans));
     if (ans_len < 0) {
         send_be32(client_fd, (uint32_t) ans_len);
-        return 1;
+        return CMD_HANDLED;
     }
     if (ans_len < 12) {
         send_be32(client_fd, (uint32_t) (-EIO));
-        return 1;
+        return CMD_HANDLED;
     }
 
     // Restore original query ID to match AOSP ResNSendHandler.
     ans[0] = query[0];
     ans[1] = query[1];
     uint32_t rcode = (uint32_t) (ans[3] & 0x0fU);
-    if (send_be32(client_fd, rcode) < 0) return 1;
+    if (send_be32(client_fd, rcode) < 0) return CMD_HANDLED;
     send_len_and_data(client_fd, (uint32_t) ans_len, ans);
-    return 1;
+    return CMD_HANDLED;
 }
 
-static int handle_gethostbyname(
+static cmd_action_t handle_gethostbyname(
     int client_fd,
     const conn_policy_t *policy,
     char **tokens,
     int token_count
 ) {
-    if (token_count != 4) return 0;
+    if (token_count < 4) {
+        send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, NULL, 0);
+        return CMD_HANDLED;
+    }
     uint32_t netid = (uint32_t) strtoul(tokens[1], NULL, 10);
     const char *host = tokens[2];
     int af = (int) strtol(tokens[3], NULL, 10);
 
-    if (policy->other_vpn_netid != 0 && (netid & 0xffffU) == policy->other_vpn_netid) return 0;
-    if (af != AF_INET && af != AF_INET6) return 0;
-    if (should_bypass_hostname(host)) return 0;
+    if (policy->other_vpn_netid != 0 && (netid & 0xffffU) == policy->other_vpn_netid) {
+        return CMD_BYPASS_NETD;
+    }
+    int allow_lan = policy->bypass_lan || policy->other_vpn_netid != 0;
+    if (should_bypass_hostname(host, allow_lan)) {
+        return CMD_BYPASS_NETD;
+    }
+    if (af != AF_INET && af != AF_INET6) {
+        send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, NULL, 0);
+        return CMD_HANDLED;
+    }
 
     if (af == AF_INET6 && !policy->ipv6) {
         send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, NULL, 0);
-        return 1;
+        return CMD_HANDLED;
     }
 
     dns_result_t res;
@@ -1232,16 +1465,16 @@ static int handle_gethostbyname(
     size_t count = (af == AF_INET) ? res.v4_count : res.v6_count;
     if (count == 0) {
         send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, NULL, 0);
-        return 1;
+        return CMD_HANDLED;
     }
 
     const char *h_name = (res.canon[0] != '\0') ? res.canon : host;
-    if (send_code(client_fd, DNS_PROXY_QUERY_RESULT) < 0) return 1;
-    if (send_len_and_data(client_fd, (uint32_t) (strlen(h_name) + 1), h_name) < 0) return 1;
-    if (send_len_and_data(client_fd, 0, "") < 0) return 1; // No aliases.
-    if (send_be32(client_fd, (uint32_t) af) < 0) return 1;
+    if (send_code(client_fd, DNS_PROXY_QUERY_RESULT) < 0) return CMD_HANDLED;
+    if (send_len_and_data(client_fd, (uint32_t) (strlen(h_name) + 1), h_name) < 0) return CMD_HANDLED;
+    if (send_len_and_data(client_fd, 0, "") < 0) return CMD_HANDLED; // No aliases.
+    if (send_be32(client_fd, (uint32_t) af) < 0) return CMD_HANDLED;
     uint32_t addr_len = (af == AF_INET) ? 4 : 16;
-    if (send_be32(client_fd, addr_len) < 0) return 1;
+    if (send_be32(client_fd, addr_len) < 0) return CMD_HANDLED;
 
     for (size_t i = 0; i < count; i++) {
         uint8_t padded[16];
@@ -1252,10 +1485,69 @@ static int handle_gethostbyname(
             memcpy(padded, &res.v6[i], 16);
         }
         // AOSP sendhostent always transmits 16-byte address slots regardless of address family.
-        if (send_len_and_data(client_fd, 16, padded) < 0) return 1;
+        if (send_len_and_data(client_fd, 16, padded) < 0) return CMD_HANDLED;
     }
     send_len_and_data(client_fd, 0, "");
-    return 1;
+    return CMD_HANDLED;
+}
+
+static cmd_action_t handle_gethostbyaddr(
+    int client_fd,
+    const conn_policy_t *policy,
+    char **tokens,
+    int token_count
+) {
+    if (token_count >= 5) {
+        uint32_t netid = (uint32_t) strtoul(tokens[4], NULL, 10);
+        if (policy->other_vpn_netid != 0 && (netid & 0xffffU) == policy->other_vpn_netid) {
+            return CMD_BYPASS_NETD;
+        }
+        if (is_loopback_literal(tokens[1])) {
+            return CMD_BYPASS_NETD;
+        }
+    }
+    send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, NULL, 0);
+    return CMD_HANDLED;
+}
+
+static int tokenize_framework_cmd(char *p, char **tokens, int max_tokens) {
+    int count = 0;
+    while (*p != '\0') {
+        while (*p == ' ') p++;
+        if (*p == '\0') break;
+        if (count >= max_tokens) return -1;
+        if (*p == '"') {
+            p++;
+            char *dst = p;
+            tokens[count++] = dst;
+            while (*p != '\0' && *p != '"') {
+                if (*p == '\\' && p[1] != '\0') p++;
+                *dst++ = *p++;
+            }
+            if (*p != '"') return -1;
+            p++;
+            if (*p != '\0' && *p != ' ') return -1;
+            if (*p == ' ') p++;
+            *dst = '\0';
+        } else {
+            tokens[count++] = p;
+            while (*p != '\0' && *p != ' ') p++;
+            if (*p == ' ') *p++ = '\0';
+        }
+    }
+    return count;
+}
+
+static void handle_blocked_client(int client_fd, char **tokens, int token_count) {
+    if (token_count <= 0) return;
+    if (strcmp(tokens[0], "getaddrinfo") == 0) {
+        int32_t rv = EAI_AGAIN;
+        send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, &rv, sizeof(rv));
+    } else if (strcmp(tokens[0], "resnsend") == 0) {
+        send_be32(client_fd, (uint32_t) (-EAGAIN));
+    } else if (strcmp(tokens[0], "gethostbyname") == 0 || strcmp(tokens[0], "gethostbyaddr") == 0) {
+        send_binary_msg(client_fd, DNS_PROXY_OPERATION_FAILED, NULL, 0);
+    }
 }
 
 static void handle_client(int client_fd) {
@@ -1267,10 +1559,7 @@ static void handle_client(int client_fd) {
     }
 
     conn_policy_t policy = snapshot_policy_for_uid((uint32_t) cred.uid);
-    if (policy.is_blocked) {
-        return;
-    }
-    if (!policy.is_proxied) {
+    if (policy.mode == MODE_PASSTHROUGH) {
         splice_to_real_netd(client_fd, &cred, 1, NULL, 0);
         return;
     }
@@ -1300,37 +1589,37 @@ static void handle_client(int client_fd) {
         }
     }
 
+    // Fail closed on truncated/overlong frames: never splice arbitrary payloads to real netd.
     if (!found_nul) {
-        splice_to_real_netd(client_fd, &cred, 1, raw, total);
         return;
     }
 
     char cmd_copy[MAX_CMD_LEN];
     memcpy(cmd_copy, raw, nul_pos + 1);
 
-    char *tokens[16];
-    int token_count = 0;
-    char *p = cmd_copy;
-    while (*p != '\0' && token_count < 16) {
-        while (*p == ' ') p++;
-        if (*p == '\0') break;
-        tokens[token_count++] = p;
-        while (*p != '\0' && *p != ' ') p++;
-        if (*p == ' ') *p++ = '\0';
+    char *tokens[MAX_CMD_TOKENS];
+    int token_count = tokenize_framework_cmd(cmd_copy, tokens, MAX_CMD_TOKENS);
+    if (token_count <= 0) {
+        return;
     }
 
-    int handled = 0;
-    if (token_count > 0) {
-        if (strcmp(tokens[0], "getaddrinfo") == 0) {
-            handled = handle_getaddrinfo(client_fd, &policy, tokens, token_count);
-        } else if (strcmp(tokens[0], "resnsend") == 0) {
-            handled = handle_resnsend(client_fd, &policy, tokens, token_count);
-        } else if (strcmp(tokens[0], "gethostbyname") == 0) {
-            handled = handle_gethostbyname(client_fd, &policy, tokens, token_count);
-        }
+    if (policy.mode == MODE_BLOCK) {
+        handle_blocked_client(client_fd, tokens, token_count);
+        return;
     }
 
-    if (!handled) {
+    cmd_action_t action = CMD_REJECT;
+    if (strcmp(tokens[0], "getaddrinfo") == 0) {
+        action = handle_getaddrinfo(client_fd, &policy, tokens, token_count);
+    } else if (strcmp(tokens[0], "resnsend") == 0) {
+        action = handle_resnsend(client_fd, &policy, tokens, token_count);
+    } else if (strcmp(tokens[0], "gethostbyname") == 0) {
+        action = handle_gethostbyname(client_fd, &policy, tokens, token_count);
+    } else if (strcmp(tokens[0], "gethostbyaddr") == 0) {
+        action = handle_gethostbyaddr(client_fd, &policy, tokens, token_count);
+    }
+
+    if (action == CMD_BYPASS_NETD) {
         struct timeval zero_tv = {.tv_sec = 0, .tv_usec = 0};
         setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
         setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &zero_tv, sizeof(zero_tv));
@@ -1417,6 +1706,7 @@ static void write_ready_marker(const char *path) {
     }
 }
 
+#ifndef MXRAY_DNSPROXYD_TEST_HARNESS
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s run <policy_file> <ready_file> | %s cleanup\n", argv[0], argv[0]);
@@ -1438,6 +1728,10 @@ int main(int argc, char **argv) {
     g_policy_path = argv[2];
     const char *ready_path = argv[3];
 
+    if (pipe2(g_sig_pipe, O_CLOEXEC | O_NONBLOCK) < 0) {
+        fprintf(stderr, "mxraydns: signal pipe2: %s\n", strerror(errno));
+        return 1;
+    }
     if (install_signal_handlers() < 0) return 1;
     if (load_policy_from_file(g_policy_path) < 0) return 1;
 
@@ -1464,6 +1758,10 @@ int main(int argc, char **argv) {
     }
 
     if (worker_pid == 0) {
+        close(g_sig_pipe[0]);
+        close(g_sig_pipe[1]);
+        g_sig_pipe[0] = -1;
+        g_sig_pipe[1] = -1;
         close(sync_pipe[0]);
         if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) < 0) {
             fprintf(stderr, "mxraydns: PR_SET_PDEATHSIG: %s\n", strerror(errno));
@@ -1509,6 +1807,9 @@ int main(int argc, char **argv) {
 
     int exit_code = 0;
     for (;;) {
+        char drain_buf[64];
+        while (read(g_sig_pipe[0], drain_buf, sizeof(drain_buf)) > 0) {}
+
         if (g_reload) {
             g_reload = 0;
             kill(worker_pid, SIGHUP);
@@ -1532,16 +1833,26 @@ int main(int argc, char **argv) {
         }
 
         int status = 0;
-        pid_t rc = waitpid(worker_pid, &status, 0);
+        pid_t rc = waitpid(worker_pid, &status, WNOHANG);
         if (rc == worker_pid) {
             exit_code = 1;
             break;
         }
-        if (rc < 0 && errno == EINTR) continue;
-        exit_code = 1;
-        break;
+        if (rc < 0 && errno != EINTR) {
+            exit_code = 1;
+            break;
+        }
+
+        struct pollfd sig_pfd = {.fd = g_sig_pipe[0], .events = POLLIN, .revents = 0};
+        if (poll(&sig_pfd, 1, 200) < 0 && errno != EINTR) {
+            exit_code = 1;
+            break;
+        }
     }
 
+    if (g_sig_pipe[0] >= 0) close(g_sig_pipe[0]);
+    if (g_sig_pipe[1] >= 0) close(g_sig_pipe[1]);
     cleanup_mounts();
     return exit_code;
 }
+#endif

@@ -220,6 +220,7 @@ class ConnectionManager(
                             activePolicy = dnsProxySetup.inactivePolicy.copy(
                                 active = !standDownActive,
                                 port = allocatedPort,
+                                blockWhileInactive = false,
                             ),
                         )
                     }
@@ -472,6 +473,10 @@ class ConnectionManager(
             profileIds = appRoutingPlan.routeProfileIds,
             bypassUids = runtimeBypassUids(appRoutingPlan.directUids),
             blockedUids = appRoutingPlan.blockedUids - environment.appUid,
+            forceUids = appRoutingPlan.explicitSystemProxyUids(),
+            bypassLan = runtimeSettings.bypassLan,
+            fakeDns = true,
+            blockWhileInactive = true,
         )
         val pid = rootDnsProxy.start(inactivePolicy)
         if (pid <= 0) {
@@ -839,98 +844,110 @@ class ConnectionManager(
     private suspend fun finishRuntimeSetup(setup: ConnectionSetup, pid: Int): Boolean {
         val tproxyPlan = setup.tproxyPlan
         if (setup.rootBackend == RootConnectionBackend.Tproxy && tproxyPlan != null) {
-            return coroutineScope {
-                val apiReadiness = async { measureXrayApiReadiness(pid) }
-                val routingResult = executeStep(
-                    ConnectionStep(
-                        "TPROXY routing setup",
-                        ConnectionProgress.ConfiguringRouting,
-                        telemetryStep = ConnectionTelemetryStep.ActivateTproxy,
-                        isSuccessful = { it.success },
-                        action = { tproxyGateway.activate(tproxyPlan) },
-                    ),
-                )
-                if (!routingResult.success) {
-                    apiReadiness.cancel()
-                    diagnostics.logTproxyDiagnostics("tproxy-activation-failure", tproxyPlan.runtimeState, pid)
-                    failRouting(routingResult)
-                    return@coroutineScope false
-                }
-                if (!finishXrayApiReadiness(apiReadiness.await())) return@coroutineScope false
-                val verification = executeStep(
-                    ConnectionStep(
-                        "TPROXY routing verification",
-                        ConnectionProgress.ConfiguringRouting,
-                        telemetryStep = ConnectionTelemetryStep.VerifyTproxy,
-                        isSuccessful = { it.success },
-                        action = { tproxyGateway.verifyActivation(tproxyPlan.runtimeState) },
-                    ),
-                )
-                if (!verification.success) {
-                    diagnostics.logTproxyDiagnostics("tproxy-health-failure", tproxyPlan.runtimeState, pid)
-                    log.append(LogSource.APP, "ERROR: ${verification.error}")
-                    fail(environment.describe(ConnectionError.TproxyHealthCheck))
-                    return@coroutineScope false
-                }
-                tproxyRouting.markAudited()
-                if (tproxyPlan.runtimeState.otherVpnMode == OtherVpnMode.TunnelInTunnel) {
-                    tproxyRouting.syncOtherVpnRules(tproxyPlan.runtimeState)
-                }
-                if (!ensureProcessAliveAfterSetup(pid)) return@coroutineScope false
-                if (!activateRootDnsProxy(setup)) return@coroutineScope false
-                tproxyPlan.runtimeState.otherVpnRoutes.takeIf { it.isNotEmpty() }?.let { routes ->
-                    log.append(LogSource.APP, "Left to the other VPN: ${routes.joinToString()}")
-                }
-                tproxyPlan.runtimeState.standDownRoutes.takeIf { it.isNotEmpty() }?.let { routes ->
-                    log.append(LogSource.APP, "Standing down for the other VPN: ${routes.joinToString()}")
-                }
-                if (tproxyPlan.runtimeState.tetherUpstreamInterface != null) {
-                    val mode = if (tproxyPlan.runtimeState.dynamicLocalAddresses) {
-                        "kernel addrtype (no local-address polling)"
-                    } else {
-                        "static address snapshot (${tproxyPlan.runtimeState.localAddresses.size} addresses)"
-                    }
-                    log.append(LogSource.APP, "Tether routing: $mode")
-                }
-                log.append(LogSource.APP, "TPROXY routing applied")
-                finishTransitionGuard()
-            }
+            return finishTproxyRuntimeSetup(setup, tproxyPlan, pid)
         }
         if (!setup.managesSystemRouting) return waitForXrayApiReady(pid) && finishTransitionGuard()
+        return finishRootTunRuntimeSetup(setup, pid)
+    }
+
+    private suspend fun finishTproxyRuntimeSetup(
+        setup: ConnectionSetup,
+        tproxyPlan: TproxyTrafficPlan,
+        pid: Int,
+    ): Boolean = coroutineScope {
+        val apiReadiness = async { measureXrayApiReadiness(pid) }
+        val routingResult = executeStep(
+            ConnectionStep(
+                "TPROXY routing setup",
+                ConnectionProgress.ConfiguringRouting,
+                telemetryStep = ConnectionTelemetryStep.ActivateTproxy,
+                isSuccessful = { it.success },
+                action = { tproxyGateway.activate(tproxyPlan) },
+            ),
+        )
+        if (!routingResult.success) {
+            apiReadiness.cancel()
+            diagnostics.logTproxyDiagnostics("tproxy-activation-failure", tproxyPlan.runtimeState, pid)
+            failRouting(routingResult)
+            return@coroutineScope false
+        }
+        if (!finishXrayApiReadiness(apiReadiness.await())) return@coroutineScope false
+        val verification = executeStep(
+            ConnectionStep(
+                "TPROXY routing verification",
+                ConnectionProgress.ConfiguringRouting,
+                telemetryStep = ConnectionTelemetryStep.VerifyTproxy,
+                isSuccessful = { it.success },
+                action = { tproxyGateway.verifyActivation(tproxyPlan.runtimeState) },
+            ),
+        )
+        if (!verification.success) {
+            diagnostics.logTproxyDiagnostics("tproxy-health-failure", tproxyPlan.runtimeState, pid)
+            log.append(LogSource.APP, "ERROR: ${verification.error}")
+            fail(environment.describe(ConnectionError.TproxyHealthCheck))
+            return@coroutineScope false
+        }
+        tproxyRouting.markAudited()
+        if (tproxyPlan.runtimeState.otherVpnMode == OtherVpnMode.TunnelInTunnel) {
+            tproxyRouting.syncOtherVpnRules(tproxyPlan.runtimeState)
+        }
+        if (!ensureProcessAliveAfterSetup(pid)) return@coroutineScope false
+        if (!activateRootDnsProxy(setup)) return@coroutineScope false
+        logTproxyActivationSummary(tproxyPlan)
+        finishTransitionGuard()
+    }
+
+    private fun logTproxyActivationSummary(tproxyPlan: TproxyTrafficPlan) {
+        tproxyPlan.runtimeState.otherVpnRoutes.takeIf { it.isNotEmpty() }?.let { routes ->
+            log.append(LogSource.APP, "Left to the other VPN: ${routes.joinToString()}")
+        }
+        tproxyPlan.runtimeState.standDownRoutes.takeIf { it.isNotEmpty() }?.let { routes ->
+            log.append(LogSource.APP, "Standing down for the other VPN: ${routes.joinToString()}")
+        }
+        if (tproxyPlan.runtimeState.tetherUpstreamInterface != null) {
+            val mode = if (tproxyPlan.runtimeState.dynamicLocalAddresses) {
+                "kernel addrtype (no local-address polling)"
+            } else {
+                "static address snapshot (${tproxyPlan.runtimeState.localAddresses.size} addresses)"
+            }
+            log.append(LogSource.APP, "Tether routing: $mode")
+        }
+        log.append(LogSource.APP, "TPROXY routing applied")
+    }
+
+    private suspend fun finishRootTunRuntimeSetup(setup: ConnectionSetup, pid: Int): Boolean = coroutineScope {
         val settings = setup.runtimeSettings
-        return coroutineScope {
-            val apiReadiness = async { measureXrayApiReadiness(pid) }
-            val routingReady = waitForRootTun(
+        val apiReadiness = async { measureXrayApiReadiness(pid) }
+        val routingReady = waitForRootTun(
+            managesSystemRouting = true,
+            tunName = setup.tunName,
+            appRouteCount = setup.appRoutingPlan.tunRoutes.size,
+            allowIpv6 = settings.allowIpv6,
+            pid = pid,
+        ) &&
+            applyRootRouting(
                 managesSystemRouting = true,
                 tunName = setup.tunName,
-                appRouteCount = setup.appRoutingPlan.tunRoutes.size,
+                fwmark = setup.fwmark,
+                routeTable = setup.routeTable,
+                bypassTable = setup.bypassTable,
+                physicalRoute = setup.physicalRoute,
                 allowIpv6 = settings.allowIpv6,
-                pid = pid,
-            ) &&
-                applyRootRouting(
-                    managesSystemRouting = true,
-                    tunName = setup.tunName,
-                    fwmark = setup.fwmark,
-                    routeTable = setup.routeTable,
-                    bypassTable = setup.bypassTable,
-                    physicalRoute = setup.physicalRoute,
-                    allowIpv6 = settings.allowIpv6,
-                    tunnelTetheredClients = settings.tunnelTetheredClients,
-                    bypassLan = settings.bypassLan,
-                    appRoutingPlan = setup.appRoutingPlan,
-                    fakeDnsIpv4Pool = settings.fakeDnsIpv4Pool.takeIf { setup.dnsProxy != null },
-                    fakeDnsIpv6Pool = settings.fakeDnsIpv6Pool.takeIf { setup.dnsProxy != null && settings.allowIpv6 },
-                    dnsProxyActive = setup.dnsProxy != null,
-                )
-            if (!routingReady) {
-                apiReadiness.cancel()
-                return@coroutineScope false
-            }
-            finishXrayApiReadiness(apiReadiness.await()) &&
-                ensureProcessAliveAfterSetup(pid) &&
-                activateRootDnsProxy(setup) &&
-                finishTransitionGuard()
+                tunnelTetheredClients = settings.tunnelTetheredClients,
+                bypassLan = settings.bypassLan,
+                appRoutingPlan = setup.appRoutingPlan,
+                fakeDnsIpv4Pool = settings.fakeDnsIpv4Pool.takeIf { setup.dnsProxy != null },
+                fakeDnsIpv6Pool = settings.fakeDnsIpv6Pool.takeIf { setup.dnsProxy != null && settings.allowIpv6 },
+                dnsProxyActive = setup.dnsProxy != null,
+            )
+        if (!routingReady) {
+            apiReadiness.cancel()
+            return@coroutineScope false
         }
+        finishXrayApiReadiness(apiReadiness.await()) &&
+            ensureProcessAliveAfterSetup(pid) &&
+            activateRootDnsProxy(setup) &&
+            finishTransitionGuard()
     }
 
     private suspend fun activateRootDnsProxy(setup: ConnectionSetup): Boolean {
@@ -1548,6 +1565,16 @@ class ConnectionManager(
     }
 
     override suspend fun isProcessAlive(pid: Int): Boolean = processFor(pid)?.isAlive(pid) ?: false
+
+    override suspend fun isAuxiliaryProcessHealthy(): Boolean {
+        if (!isUsingRootRuntime) return true
+        val dnsProxyPid = stateStore.read()?.dnsProxyPid ?: return true
+        val healthy = rootDnsProxy.isHealthy(dnsProxyPid)
+        if (!healthy) {
+            log.append(LogSource.APP, "Root dnsproxyd proxy (PID $dnsProxyPid) is no longer healthy")
+        }
+        return healthy
+    }
 
     suspend fun isRestorableRootProcessAlive(pid: Int): Boolean = executeStep(
         ConnectionStep(

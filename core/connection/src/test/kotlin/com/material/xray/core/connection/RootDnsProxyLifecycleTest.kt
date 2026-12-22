@@ -56,8 +56,32 @@ class RootDnsProxyLifecycleTest {
         assertTrue(writtenConfig.contains("53530"))
 
         assertTrue(context.manager.isRootTrafficAvailable(tunAvailable = true))
+        assertTrue(context.manager.isAuxiliaryProcessHealthy())
         dnsProxy.healthy = false
         assertFalse(context.manager.isRootTrafficAvailable(tunAvailable = true))
+        assertFalse(context.manager.isAuxiliaryProcessHealthy())
+    }
+
+    @Test
+    fun `RootDnsProxyPolicy encodes force UIDs, bypassLan, fakeDns, and blockWhileInactive`() {
+        val encoded = RootDnsProxyPolicy(
+            active = false,
+            port = 53_530,
+            ipv6 = false,
+            appUid = 10_100,
+            otherVpnNetId = 0,
+            profileIds = setOf(0, 10),
+            bypassUids = setOf(10_100, 10_200),
+            forceUids = setOf(1_001),
+            bypassLan = false,
+            fakeDns = true,
+            blockWhileInactive = true,
+        ).encode()
+
+        assertTrue(encoded.contains("bypass_lan=0\n"))
+        assertTrue(encoded.contains("fakedns=1\n"))
+        assertTrue(encoded.contains("block_while_inactive=1\n"))
+        assertTrue(encoded.contains("force=1001\n"))
     }
 
     @Test

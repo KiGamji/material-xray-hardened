@@ -12,6 +12,7 @@ import com.material.xray.core.database.entity.routeAssignment
 import com.material.xray.core.model.ServerConfig
 import com.material.xray.core.model.appKey
 import com.material.xray.core.model.expandWithSdkSandboxUids
+import com.material.xray.core.model.isApplicationUid
 import com.material.xray.core.model.isExplicitlyRoutableUid
 import com.material.xray.core.model.profileIdForUid
 import com.material.xray.core.xray.AppProxyRoute
@@ -24,7 +25,13 @@ data class AppRoutingPlan(
     val tunRoutes: List<TunManager.AppTunRoute>,
     val proxyServerIds: List<Long>,
     val routeProfileIds: Set<Int>,
-)
+) {
+    fun explicitSystemProxyUids(): Set<Int> = tunRoutes
+        .asSequence()
+        .flatMap { it.uids.asSequence() }
+        .filter { uid -> !isApplicationUid(uid) && isExplicitlyRoutableUid(uid) }
+        .toSet()
+}
 
 interface RoutingPlanBuilder {
     suspend fun build(

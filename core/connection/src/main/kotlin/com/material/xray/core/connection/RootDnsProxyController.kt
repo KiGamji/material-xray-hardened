@@ -12,6 +12,10 @@ data class RootDnsProxyPolicy(
     val profileIds: Set<Int>,
     val bypassUids: Set<Int>,
     val blockedUids: Set<Int> = emptySet(),
+    val forceUids: Set<Int> = emptySet(),
+    val bypassLan: Boolean = true,
+    val fakeDns: Boolean = true,
+    val blockWhileInactive: Boolean = false,
 ) {
     fun encode(): String = buildString {
         appendLine("active=${if (active) 1 else 0}")
@@ -19,9 +23,13 @@ data class RootDnsProxyPolicy(
         appendLine("ipv6=${if (ipv6) 1 else 0}")
         appendLine("app_uid=$appUid")
         appendLine("other_vpn_netid=$otherVpnNetId")
+        appendLine("bypass_lan=${if (bypassLan) 1 else 0}")
+        appendLine("fakedns=${if (fakeDns) 1 else 0}")
+        appendLine("block_while_inactive=${if (blockWhileInactive) 1 else 0}")
         profileIds.toSortedSet().forEach { appendLine("profile=$it") }
         bypassUids.toSortedSet().forEach { appendLine("bypass=$it") }
         blockedUids.toSortedSet().forEach { appendLine("block=$it") }
+        forceUids.toSortedSet().forEach { appendLine("force=$it") }
     }
 }
 

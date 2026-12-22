@@ -291,9 +291,45 @@ class XrayHealthWatchdogTest {
         assertEquals(2, probeCount)
     }
 
+    @Test
+    fun `unhealthy auxiliary root daemon schedules recovery even when passive monitoring is disabled`() = runTest {
+        val stateCoordinator = ConnectionStateCoordinator()
+        val probe = FakeHealthProbe(processAlive = true, auxiliaryHealthy = false)
+        val recoveryCauses = mutableListOf<CoreRecoveryCause>()
+        val killedPids = mutableListOf<Int?>()
+        val watchdog = XrayHealthWatchdog(
+            scope = backgroundScope,
+            stateCoordinator = stateCoordinator,
+            healthProbe = probe,
+            log = LogBuffer(),
+            config = config(),
+            passiveMonitoringEnabled = { false },
+            memoryRestartThresholdMiB = { 1_000 },
+            elapsedRealtime = { testScheduler.currentTime },
+            tunnelAvailable = { true },
+            runtimeModeRecoveryReason = { null },
+            scheduleNetworkSafetyCheck = {},
+            recover = { cause, _, _, pidToKill ->
+                recoveryCauses += cause
+                killedPids += pidToKill
+                true
+            },
+            dispatcher = StandardTestDispatcher(testScheduler),
+        )
+        stateCoordinator.markConnected(connectedState())
+
+        watchdog.start(connectedState())
+        advanceTimeBy(100)
+        runCurrent()
+
+        assertEquals(listOf(CoreRecoveryCause.TunnelUnavailable), recoveryCauses)
+        assertEquals(listOf<Int?>(42), killedPids)
+    }
+
     private class FakeHealthProbe(
         private val processAlive: Boolean,
         private val sysStats: XraySysStats? = null,
+        private val auxiliaryHealthy: Boolean = true,
     ) : XrayHealthProbe {
         var aliveChecks = 0
         var memoryChecks = 0
@@ -303,6 +339,8 @@ class XrayHealthWatchdogTest {
             aliveChecks++
             return processAlive
         }
+
+        override suspend fun isAuxiliaryProcessHealthy(): Boolean = auxiliaryHealthy
 
         override suspend fun readCrashReason(): String = "crashed"
         override suspend fun readProcessResidentMemoryMb(pid: Int): Long {

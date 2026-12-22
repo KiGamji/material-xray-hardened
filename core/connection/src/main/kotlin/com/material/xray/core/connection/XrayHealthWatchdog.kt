@@ -29,6 +29,7 @@ data class XrayHealthWatchdogConfig(
 
 interface XrayHealthProbe {
     suspend fun isProcessAlive(pid: Int): Boolean
+    suspend fun isAuxiliaryProcessHealthy(): Boolean = true
     suspend fun readCrashReason(): String
     suspend fun readProcessResidentMemoryMb(pid: Int): Long?
     suspend fun readXraySysStats(): XraySysStats?
@@ -168,6 +169,17 @@ class XrayHealthWatchdog(
                 "xray process $pid exited unexpectedly ($reason); reconnecting...",
                 pid,
                 null,
+            )
+        }
+        if (!isCurrent(session)) return false
+
+        if (!healthProbe.isAuxiliaryProcessHealthy()) {
+            if (!isCurrent(session)) return false
+            return !recover(
+                CoreRecoveryCause.TunnelUnavailable,
+                "xray auxiliary root daemon exited unexpectedly; reconnecting...",
+                pid,
+                pid,
             )
         }
         if (!isCurrent(session)) return false

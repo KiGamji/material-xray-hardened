@@ -333,6 +333,9 @@ class ActiveRoutingUpdater(
                     profileIds = appRoutingPlan.routeProfileIds,
                     bypassUids = runtimeBypassUids(appRoutingPlan.directUids),
                     blockedUids = appRoutingPlan.blockedUids - appUidProvider(),
+                    forceUids = appRoutingPlan.explicitSystemProxyUids(),
+                    bypassLan = bypassLan,
+                    blockWhileInactive = true,
                 ),
             )
             if (!updatedDns) {

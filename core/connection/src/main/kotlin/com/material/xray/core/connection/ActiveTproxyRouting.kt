@@ -250,6 +250,8 @@ internal class ActiveTproxyRouting(
                     profileIds = appRoutingPlan.routeProfileIds,
                     bypassUids = plan.bypassUids,
                     blockedUids = plan.blockedUids,
+                    forceUids = appRoutingPlan.explicitSystemProxyUids(),
+                    bypassLan = updatedTproxy.bypassLan,
                 ),
             )
             if (!updatedDns) {
@@ -296,6 +298,8 @@ internal class ActiveTproxyRouting(
                 profileIds = appRoutingPlan.routeProfileIds,
                 bypassUids = bypassUids,
                 blockedUids = appRoutingPlan.blockedUids - environment.appUid,
+                forceUids = appRoutingPlan.explicitSystemProxyUids(),
+                bypassLan = tproxyState.bypassLan,
             ),
         )
     }
