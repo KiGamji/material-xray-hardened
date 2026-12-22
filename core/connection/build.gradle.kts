@@ -15,3 +15,16 @@ dependencies {
     implementation(libs.coroutines.core)
     implementation(libs.serialization.json)
 }
+
+tasks.register<Test>("liveKernelTest") {
+    group = "verification"
+    description = "Runs live Linux network-namespace packet-leak tests via root or WSL2."
+    val testSourceSet = sourceSets.named("test").get()
+    testClassesDirs = testSourceSet.output.classesDirs
+    classpath = testSourceSet.runtimeClasspath
+    systemProperty("mxray.liveKernel", "true")
+    filter {
+        includeTestsMatching("*LiveKernel*")
+    }
+    outputs.upToDateWhen { false }
+}

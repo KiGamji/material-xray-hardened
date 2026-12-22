@@ -1,0 +1,202 @@
+package com.material.xray.core.connection.live
+
+import com.material.xray.core.connection.routing.TproxyManager
+import com.material.xray.core.connection.routing.TproxyTrafficGroup
+import com.material.xray.core.connection.routing.TproxyTrafficPlan
+import com.material.xray.core.connection.routing.TunManager
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Test
+
+/**
+ * End-to-end live Linux kernel (`netns` + `veth` + `/dev/net/tun` + `iptables` + `ip rule`)
+ * verification suite. Executes real `TunManager` and `TproxyManager` shell commands and blasts real
+ * multi-UID sockets while sniffing the simulated ISP peer interface.
+ */
+class LiveKernelRoutingLeakTest {
+    @Before
+    fun requireLiveKernel() {
+        assumeTrue("Live kernel test requires -Dmxray.liveKernel=true and root/WSL2", LiveNetnsEnvironment.isAvailable())
+    }
+
+    @Test
+    fun `live netns testbed captures baseline direct traffic and routes Root TUN traffic into tun`() = runBlocking {
+        LiveNetnsEnvironment.create().use { env ->
+            // 1) Baseline before tunnel: app packet reaches ISP directly.
+            assertEquals(
+                "ok",
+                env.sendPacket(
+                    uid = LiveNetnsEnvironment.NORMAL_APP_UID,
+                    protocol = "udp",
+                    dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                    dstPort = 443,
+                    tag = "BASELINE_DIRECT",
+                ),
+            )
+            assertTrue(env.ispPackets().any { it.tag == "BASELINE_DIRECT" })
+            env.clearCapturedPackets()
+
+            // 2) Bring up real TUN + TunManager routing.
+            val tunManager = TunManager(env::executeInDevice)
+            val tunPid = env.startMockTunDaemon("wlan1")
+            try {
+                val tunSetup = tunManager.configureTun(
+                    tunName = "wlan1",
+                    appRouteCount = 0,
+                    allowIpv6 = false,
+                    processId = tunPid,
+                )
+                assertTrue("configureTun failed: ${tunSetup.error}", tunSetup.success)
+                val physicalRoute = requireNotNull(tunManager.detectPhysicalRoute("wlan1"))
+                assertEquals("wlan0", physicalRoute.dev)
+
+                val routing = tunManager.applyRouting(
+                    tunName = "wlan1",
+                    fwmark = 255,
+                    routeTable = 100,
+                    bypassTable = 101,
+                    physicalRoute = physicalRoute,
+                    allowIpv6 = false,
+                    bypassUids = setOf(LiveNetnsEnvironment.APP_UID, LiveNetnsEnvironment.BYPASS_APP_UID),
+                    routeProfileIds = setOf(0),
+                )
+                assertTrue("applyRouting failed: ${routing.error}", routing.success)
+
+                // Normal app IPv4 goes into wlan1 TUN (0 leaked packets at ISP); IPv6 is rejected.
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.NORMAL_APP_UID,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "TUN_APP_V4",
+                    ),
+                )
+                val ipv6Outcome = env.sendPacket(
+                    uid = LiveNetnsEnvironment.NORMAL_APP_UID,
+                    protocol = "udp",
+                    dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV6,
+                    dstPort = 443,
+                    tag = "TUN_APP_V6_BLOCKED",
+                )
+                assertTrue("Expected IPv6 ENETUNREACH/EACCES, got $ipv6Outcome", ipv6Outcome != "ok")
+
+                // Bypassed app and Xray's own fwmark=255 socket DO reach ISP as configured.
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.BYPASS_APP_UID,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "TUN_BYPASS_APP",
+                    ),
+                )
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.ROOT_CORE_UID,
+                        gid = LiveNetnsEnvironment.APP_UID,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "XRAY_MARKED_EGRESS",
+                        fwmark = 255,
+                    ),
+                )
+
+                val tunTags = env.tunPackets().map { it.tag }.toSet()
+                val ispTags = env.ispPackets().map { it.tag }.toSet()
+                assertTrue("Expected TUN to capture TUN_APP_V4, got $tunTags", "TUN_APP_V4" in tunTags)
+                assertEquals(setOf("TUN_BYPASS_APP", "XRAY_MARKED_EGRESS"), ispTags)
+            } finally {
+                env.killDaemon(tunPid)
+            }
+        }
+    }
+
+    @Test
+    fun `live netns testbed verifies real xt_TPROXY interception with IP_TRANSPARENT socket`() = runBlocking {
+        LiveNetnsEnvironment.create().use { env ->
+            val tproxyPort = 15432
+            val tproxyManager = TproxyManager(LiveNetnsEnvironment.APP_UID, env::executeInDevice)
+            val daemonPid = env.startMockTproxyDaemon(port = tproxyPort, ipv6 = false)
+            try {
+                val connmarkSupported = tproxyManager.supportsConnmarkTracking()
+                assertTrue("Expected kernel CONNMARK support in live netns", connmarkSupported)
+                val runtimeState = TproxyManager.createRuntimeState(
+                    routeTable = 300,
+                    groups = listOf(Long.MAX_VALUE to "tproxy-in-default"),
+                    ports = listOf(tproxyPort),
+                    allowIpv6 = false,
+                    tetherUpstreamInterface = null,
+                    bypassLan = false,
+                    localAddresses = emptyList(),
+                    dynamicLocalAddresses = true,
+                    rejectSystemIpv6Dns = true,
+                    connmarkTracking = connmarkSupported,
+                )
+                val plan = TproxyTrafficPlan(
+                    runtimeState = runtimeState,
+                    groups = listOf(TproxyTrafficGroup(runtimeState.groups.single(), emptySet(), isBase = true)),
+                    bypassUids = setOf(LiveNetnsEnvironment.APP_UID, LiveNetnsEnvironment.BYPASS_APP_UID),
+                    routeProfileIds = setOf(0),
+                )
+
+                val guardInstalled = tproxyManager.installGuard(plan)
+                assertTrue("TproxyManager.installGuard failed: ${guardInstalled.error}", guardInstalled.success)
+                val activated = tproxyManager.activate(plan)
+                assertTrue("TproxyManager.activate failed: ${activated.error}", activated.success)
+                val verified = tproxyManager.verify(runtimeState)
+                assertTrue("TproxyManager.verify failed: ${verified.error}", verified.success)
+                assertTrue("TproxyManager.removeGuard failed", tproxyManager.removeGuard())
+
+                // App TCP (including TIME_WAIT final ACK!) and netd port-53 DNS are intercepted locally; 0 leak to ISP!
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.NORMAL_APP_UID,
+                        protocol = "tcp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "TPROXY_APP_TCP",
+                    ),
+                )
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = 0,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV4,
+                        dstPort = 53,
+                        tag = "TPROXY_NETD_DNS53",
+                    ),
+                )
+
+                val interceptedTags = env.tproxyPackets().map { it.tag }.toSet()
+                val leakedToIsp = env.ispPackets()
+                assertEquals(setOf("TPROXY_APP_TCP", "TPROXY_NETD_DNS53"), interceptedTags)
+                assertTrue("Expected zero leaked packets at ISP (including TCP TIME_WAIT), got $leakedToIsp", leakedToIsp.isEmpty())
+
+                // Meanwhile, explicitly bypassed UIDs still establish and close direct TCP cleanly.
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.BYPASS_APP_UID,
+                        protocol = "tcp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "TPROXY_BYPASS_TCP",
+                    ),
+                )
+                assertTrue(env.ispPackets().any { it.tag == "TPROXY_BYPASS_TCP" })
+            } finally {
+                env.killDaemon(daemonPid)
+            }
+        }
+    }
+}
