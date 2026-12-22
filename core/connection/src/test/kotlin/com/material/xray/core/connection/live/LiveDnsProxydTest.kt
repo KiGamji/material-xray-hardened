@@ -151,9 +151,20 @@ class LiveDnsProxydTest {
                         break
                     ucred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
                     _, uid, _ = struct.unpack("3i", ucred)
-                    data = conn.recv(4096)
-                    netd_leaks.append((uid, data))
-                    conn.sendall(b"401\x00\x00\x00\x00\x04\x04\x00\x00\x00")
+                    conn.settimeout(0.5)
+                    buf = b""
+                    while not stop_flag:
+                        try:
+                            chunk = conn.recv(4096)
+                        except socket.timeout:
+                            break
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while b"\x00" in buf:
+                            frame, buf = buf.split(b"\x00", 1)
+                            netd_leaks.append((uid, frame + b"\x00"))
+                            conn.sendall(b"401\x00\x00\x00\x00\x04\x04\x00\x00\x00")
                     conn.close()
                 s.close()
 
@@ -279,19 +290,48 @@ class LiveDnsProxydTest {
                 # 4f. Truncated / non-NUL frame -> closed, NEVER real netd!
                 resp = query_as_uid(10150, b"getaddrinfo no-nul.example ^ 0 2 1 6 100")
                 assert resp == b""
+                # 4g. Pipelined second command smuggled after allowed 127.0.0.1 / localhost command -> closed, 0 netd leaks!
+                resp = query_as_uid(
+                    10150,
+                    b"getaddrinfo 127.0.0.1 ^ 0 2 1 6 0\x00getaddrinfo pipelined-leak.attacker.com ^ 0 2 1 6 0\x00",
+                )
+                assert resp == b"", f"pipelined command must be rejected, got {resp!r}"
+                # 4h. localhost & *.localhost must be answered locally (127.0.0.1) without touching real netd!
+                resp = query_as_uid(10150, b"getaddrinfo sub.localhost 80 0 2 1 6 100\x00")
+                assert resp.startswith(b"222\x00") and socket.inet_aton("127.0.0.1") in resp
+                # 4i. gethostbyaddr on 127.0.0.2 (misses /etc/hosts in Android) must fail closed (401), 0 netd leaks!
+                resp = query_as_uid(10150, b"gethostbyaddr 127.0.0.2 4 2 100\x00")
+                assert resp.startswith(b"401\x00")
+                # 4j. resnsend with embedded NUL in DNS label (\x01\x00...), embedded dot in label, qdcount=2, or IP literal QNAME -> -EINVAL / Xray, NEVER real netd!
+                bad_nul_q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01\x00\x08attacker\x03com\x00\x00\x01\x00\x01"
+                resp = query_as_uid(10150, b"resnsend 100 0 " + base64.b64encode(bad_nul_q) + b"\x00")
+                assert struct.unpack("!i", resp[:4])[0] < 0
+                bad_dot_q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x0eattacker.local\x00\x00\x01\x00\x01"
+                resp = query_as_uid(10150, b"resnsend 100 0 " + base64.b64encode(bad_dot_q) + b"\x00")
+                assert struct.unpack("!i", resp[:4])[0] < 0
+                two_q = (
+                    b"\x12\x34\x01\x00\x00\x02\x00\x00\x00\x00\x00\x00"
+                    b"\x09localhost\x00\x00\x01\x00\x01"
+                    b"\x08attacker\x03com\x00\x00\x01\x00\x01"
+                )
+                resp = query_as_uid(10150, b"resnsend 100 0 " + base64.b64encode(two_q) + b"\x00")
+                assert struct.unpack("!i", resp[:4])[0] < 0
+                ip_lit_q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x011\x012\x013\x014\x00\x00\x01\x00\x01"
+                resp = query_as_uid(10150, b"resnsend 100 0 " + base64.b64encode(ip_lit_q) + b"\x00")
+                assert len(netd_leaks) == 0, f"IP literal QNAME leaked to real netd: {netd_leaks}"
 
-                # 5. resnsend with HTTPS (QTYPE=65) and SVCB (QTYPE=64) must synthesize instant NOERROR NODATA
+                # 5. resnsend with HTTPS (65), SVCB (64), PTR (12), and ANY (255) must synthesize instant NOERROR NODATA
                 #    without hitting Xray upstream or real netd!
                 xray_before = len(xray_queries)
-                for qtype in (65, 64):
+                for qtype in (65, 64, 12, 255):
                     q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00" + struct.pack("!HH", qtype, 1)
                     b64 = base64.b64encode(q)
                     resp = query_as_uid(10150, b"resnsend 100 0 " + b64 + b"\x00")
                     rcode, ans_len = struct.unpack("!II", resp[:8])
                     ans = resp[8:8 + ans_len]
                     ancount = struct.unpack("!H", ans[6:8])[0]
-                    assert rcode == 0 and ancount == 0 and ans[:2] == b"\x12\x34", f"bad HTTPS/SVCB NODATA: rcode={rcode} ancount={ancount}"
-                assert len(xray_queries) == xray_before, "HTTPS/SVCB query must not be forwarded upstream under FakeDNS"
+                    assert rcode == 0 and ancount == 0 and ans[:2] == b"\x12\x34", f"bad NODATA for {qtype}: rcode={rcode} ancount={ancount}"
+                assert len(xray_queries) == xray_before, "HTTPS/SVCB/PTR/ANY query must not be forwarded upstream under FakeDNS"
 
                 # Verify ZERO leaks reached mock real netd from any proxied UID!
                 assert len(netd_leaks) == 0, f"Unexpected leaks to real netd: {netd_leaks}"
