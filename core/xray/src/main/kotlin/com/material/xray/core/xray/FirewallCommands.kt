@@ -48,6 +48,27 @@ object FirewallCommands {
             "$tool -t $table -F $chain; flushed=\$?; $tool -t $table -X $chain; removed=\$?; " +
             "[ \$result -eq 0 ] && [ \$flushed -eq 0 ] && [ \$removed -eq 0 ]; }"
     }
+
+    fun connmarkProbeCommand(
+        tool: String,
+        table: String,
+        chain: String,
+        prefixHex: String,
+        maskHex: String,
+        groupMaskHex: String,
+    ): String {
+        require(tool in tools)
+        require(table in listOf("mangle", "filter", "nat"))
+        require(chain.matches(Regex("[A-Za-z0-9_]+")))
+        return "$tool -t $table -N $chain && " +
+            "{ $tool -t $table -A $chain -p tcp -m owner ! --uid-owner 0-2147483647 " +
+            "-m connmark --mark $prefixHex/$maskHex " +
+            "-j CONNMARK --restore-mark --nfmask $groupMaskHex --ctmask $groupMaskHex && " +
+            "$tool -t $table -A $chain -p tcp -m mark --mark $prefixHex/$maskHex " +
+            "-j CONNMARK --save-mark --nfmask $groupMaskHex --ctmask $groupMaskHex; result=\$?; " +
+            "$tool -t $table -F $chain; flushed=\$?; $tool -t $table -X $chain; removed=\$?; " +
+            "[ \$result -eq 0 ] && [ \$flushed -eq 0 ] && [ \$removed -eq 0 ]; }"
+    }
 }
 
 /** Braces keep an individual command's || or semicolons from masking an earlier failure. */

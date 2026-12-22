@@ -271,6 +271,7 @@ class TproxyManagerRoutingGateway(
         }
         val ipv6UnreachableRouting = existingState?.ipv6UnreachableRouting
             ?: (!allowIpv6 && manager.supportsIpv6UnreachableRouting())
+        val connmarkTracking = existingState?.connmarkTracking ?: manager.supportsConnmarkTracking()
         val state = existingState ?: TproxyManager.createRuntimeState(
             routeTable = routeTable + TPROXY_ROUTE_TABLE_OFFSET,
             groups = routeIdentities,
@@ -287,6 +288,7 @@ class TproxyManagerRoutingGateway(
             dnsProxyActive = dnsProxyActive,
             fakeDnsIpv4Pool = fakeDnsIpv4Pool,
             fakeDnsIpv6Pool = fakeDnsIpv6Pool,
+            connmarkTracking = connmarkTracking,
         )
         require(state.groups.map { it.routeKey } == routeIdentities.map { it.first }) {
             "TPROXY traffic group topology changed"

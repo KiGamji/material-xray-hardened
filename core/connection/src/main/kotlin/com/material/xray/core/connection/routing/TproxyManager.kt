@@ -2,7 +2,6 @@ package com.material.xray.core.connection.routing
 
 import com.material.xray.core.model.OtherVpnMode
 import com.material.xray.core.model.appUidRangeForProfile
-import com.material.xray.core.model.isApplicationUid
 import com.material.xray.core.root.RootShell
 import com.material.xray.core.root.shellQuote
 import com.material.xray.core.xray.FirewallCommands
@@ -44,6 +43,7 @@ class TproxyManager internal constructor(
 
     @Volatile private var dynamicLocalAddresses = false
     private var ipv6UnreachableRoutingSupported: Boolean? = null
+    private var connmarkTrackingSupported: Boolean? = null
 
     internal suspend fun readLocalAddresses(includeIpv6: Boolean): List<String> = LocalAddresses.read(includeIpv6, executeCommand)
 
@@ -65,6 +65,24 @@ class TproxyManager internal constructor(
             ipv6UnreachableRoutingSupported = supported
         }
     }
+
+    suspend fun supportsConnmarkTracking(): Boolean {
+        connmarkTrackingSupported?.let { return it }
+        return FirewallCommands.tools.all { tool ->
+            executeCommand(connmarkProbeCommand(tool, appUid)).isSuccess
+        }.also { supported ->
+            connmarkTrackingSupported = supported
+        }
+    }
+
+    private fun connmarkProbeCommand(tool: String, appUid: Int): String = FirewallCommands.connmarkProbeCommand(
+        tool = tool,
+        table = "mangle",
+        chain = "MXC${appUid.toString(16)}",
+        prefixHex = hex(TproxyCompatibilityDetector.MARK_PREFIX),
+        maskHex = hex(TproxyCompatibilityDetector.MARK_MASK),
+        groupMaskHex = hex(TproxyCompatibilityDetector.GROUP_MARK_MASK),
+    )
 
     private fun localAddressMatchProbeCommand(tool: String, appUid: Int): String = FirewallCommands.localAddressMatchProbeCommand(
         tool = tool,
@@ -293,7 +311,7 @@ class TproxyManager internal constructor(
             val names = chainNames(appUid)
             val forwardChain = names.tetherForwardSlot(plan.runtimeState.tetherChainSlot)
             val inputChain = names.tetherInputSlot(plan.runtimeState.tetherChainSlot)
-            val forwardRules = ipv6TetherRejectRules(forwardChain, plan)
+            val forwardRules = tproxyIpv6TetherRejectRules(forwardChain, plan)
             val inputRules = tetherInputRuleCommands(IPV6, inputChain, requireNotNull(plan.runtimeState.tetherUpstreamInterface), "REJECT --reject-with icmp6-no-route")
             val restore = FirewallRestoreBatch(
                 IPV6,
@@ -478,6 +496,7 @@ class TproxyManager internal constructor(
             dnsProxyActive: Boolean = false,
             fakeDnsIpv4Pool: String? = null,
             fakeDnsIpv6Pool: String? = null,
+            connmarkTracking: Boolean = false,
         ): TproxyRuntimeState {
             require(groups.isNotEmpty())
             require(groups.size == ports.size)
@@ -510,14 +529,13 @@ class TproxyManager internal constructor(
                 dnsProxyActive = dnsProxyActive,
                 fakeDnsIpv4Pool = fakeDnsIpv4Pool,
                 fakeDnsIpv6Pool = fakeDnsIpv6Pool.takeIf { allowIpv6 },
+                connmarkTracking = connmarkTracking,
             ).followingOtherVpn(otherVpnRoutes)
         }
 
         /** What the output chain returns for every app, and what it adds with LAN bypass on. */
-        internal val alwaysReturnedCidrs
-            get() = listOf(loopbackCidr(IPV4)) + outputNonLoopbackReturnedCidrs(IPV4) +
-                listOf(loopbackCidr(IPV6)) + outputNonLoopbackReturnedCidrs(IPV6)
-        internal val lanReturnedCidrs get() = localLanCidrs(IPV4) + localLanCidrs(IPV6)
+        internal val alwaysReturnedCidrs get() = tproxyAlwaysReturnedCidrs
+        internal val lanReturnedCidrs get() = tproxyLanReturnedCidrs
 
         fun activationCommand(plan: TproxyTrafficPlan, appUid: Int): String {
             validatePlan(plan, appUid)
@@ -722,6 +740,15 @@ class TproxyManager internal constructor(
                 hasV4(returnXrayRule),
                 "has_v4_order ${shellQuote("-A $clearXrayMarkRule")} ${shellQuote("-A $returnXrayRule")}",
             )
+            commands += tproxyOwnerlessTcpVerifyRules(
+                names.slot(state.outputChainSlot),
+                state,
+                prefix,
+                mask,
+                baseMark,
+                groupMask,
+                ::hasV4,
+            )
             for (protocol in listOf("tcp", "udp")) {
                 commands += if (state.dnsProxyActive) {
                     "has_v4_fragment ${shellQuote("-m $protocol --dport 53 -j MARK --set-xmark $baseMark/$groupMask")}"
@@ -736,7 +763,7 @@ class TproxyManager internal constructor(
                 val mark = hex(group.mark)
                 commands += "has_v4_fragment ${shellQuote("--set-xmark $mark/$groupMask")}"
                 for (protocol in listOf("tcp", "udp")) {
-                    commands += hasV4("${names.prerouting}L ${listenerDestinationMatch(state)}-p $protocol -m $protocol --dport ${group.port} -m mark ! --mark $prefix/$mask -j DROP")
+                    commands += hasV4("${names.prerouting}L ${tproxyListenerDestinationMatch(state)}-p $protocol -m $protocol --dport ${group.port} -m mark ! --mark $prefix/$mask -j DROP")
                     commands += hasV4(
                         "${names.tetherSlot(state.tetherChainSlot)} -p $protocol -m mark --mark $mark/$groupMask -j TPROXY --on-port ${group.port} --on-ip ${
                             tproxyOnIp(IPV4, state.ipv6Enabled, state.tetherUpstreamInterface != null)
@@ -744,7 +771,7 @@ class TproxyManager internal constructor(
                     )
                     commands += hasV4(
                         "${names.slot(state.outputChainSlot)} " +
-                            "${canonicalLocalDestinationMatch(state, protocol)} -m $protocol --dport ${group.port} -j DROP",
+                            "${tproxyCanonicalLocalDestinationMatch(state, protocol)} -m $protocol --dport ${group.port} -j DROP",
                     )
                 }
             }
@@ -765,6 +792,15 @@ class TproxyManager internal constructor(
                 commands += hasV6(clearXrayMarkRule)
                 commands += hasV6(returnXrayRule)
                 commands += "has_v6_order ${shellQuote("-A $clearXrayMarkRule")} ${shellQuote("-A $returnXrayRule")}"
+                commands += tproxyOwnerlessTcpVerifyRules(
+                    names.slot(state.outputChainSlot),
+                    state,
+                    prefix,
+                    mask,
+                    baseMark,
+                    groupMask,
+                    ::hasV6,
+                )
                 for (protocol in listOf("tcp", "udp")) {
                     commands += if (state.dnsProxyActive) {
                         "has_v6_fragment ${shellQuote("-m $protocol --dport 53 -j MARK --set-xmark $baseMark/$groupMask")}"
@@ -779,7 +815,7 @@ class TproxyManager internal constructor(
                     val mark = hex(group.mark)
                     commands += "has_v6_fragment ${shellQuote("--set-xmark $mark/$groupMask")}"
                     for (protocol in listOf("tcp", "udp")) {
-                        commands += hasV6("${names.prerouting}L ${listenerDestinationMatch(state)}-p $protocol -m $protocol --dport ${group.port} -m mark ! --mark $prefix/$mask -j DROP")
+                        commands += hasV6("${names.prerouting}L ${tproxyListenerDestinationMatch(state)}-p $protocol -m $protocol --dport ${group.port} -m mark ! --mark $prefix/$mask -j DROP")
                         commands += hasV6(
                             "${names.tetherSlot(state.tetherChainSlot)} -p $protocol -m mark --mark $mark/$groupMask -j TPROXY " +
                                 "--on-port ${group.port} --on-ip ${tproxyOnIp(IPV6, state.ipv6Enabled)} " +
@@ -787,7 +823,7 @@ class TproxyManager internal constructor(
                         )
                         commands += hasV6(
                             "${names.slot(state.outputChainSlot)} " +
-                                "${canonicalLocalDestinationMatch(state, protocol)} " +
+                                "${tproxyCanonicalLocalDestinationMatch(state, protocol)} " +
                                 "-m $protocol --dport ${group.port} -j DROP",
                         )
                     }
@@ -1106,7 +1142,7 @@ class TproxyManager internal constructor(
             for (protocol in listOf("tcp", "udp")) {
                 add("$tool -t filter -A $chain -p $protocol -m $protocol --dport 53 -j DROP")
             }
-            tetherBypassCidrs(tool, plan.runtimeState.bypassLan).forEach { cidr ->
+            tproxyTetherBypassCidrs(tool, plan.runtimeState.bypassLan).forEach { cidr ->
                 add("$tool -t filter -A $chain -d $cidr -j RETURN")
             }
             add("$tool -t filter -A $chain -j DROP")
@@ -1173,12 +1209,18 @@ class TproxyManager internal constructor(
             )
             add("$tool -t mangle -A $chain -m owner --gid-owner $appUid -j RETURN")
             add("$tool -t mangle -A $chain -m owner --uid-owner $appUid -j RETURN")
-            uidRanges(plan.bypassUids - appUid).forEach { range ->
-                add("$tool -t mangle -A $chain -m owner --uid-owner ${range.asArgument()} -j RETURN")
+            tproxyUidRangeArguments(plan.bypassUids - appUid).forEach { range ->
+                add("$tool -t mangle -A $chain -m owner --uid-owner $range -j RETURN")
+            }
+            if (state.connmarkTracking) {
+                add(
+                    "$tool -t mangle -A $chain -p tcp -m owner ! --uid-owner $ANY_SOCKET_UID_RANGE " +
+                        "-m connmark --mark ${hex(state.markPrefix)}/${hex(state.markMask)} -j DROP",
+                )
             }
             plan.routeProfileIds.toSortedSet().forEach { profileId ->
                 val range = appUidRangeForProfile(profileId)
-                add("$tool -t mangle -A $chain -m owner --uid-owner ${range.asArgument()} -j DROP")
+                add("$tool -t mangle -A $chain -m owner --uid-owner ${range.first}-${range.last} -j DROP")
             }
         }
 
@@ -1254,7 +1296,7 @@ class TproxyManager internal constructor(
                         add("$tool -t mangle -A $chain -d $address -j RETURN")
                     }
                 }
-                tetherBypassCidrs(tool, plan.runtimeState.bypassLan, plan.runtimeState).forEach { cidr ->
+                tproxyTetherBypassCidrs(tool, plan.runtimeState.bypassLan, plan.runtimeState).forEach { cidr ->
                     add("$tool -t mangle -A $chain -d $cidr -j RETURN")
                 }
                 for (protocol in listOf("tcp", "udp")) {
@@ -1272,7 +1314,7 @@ class TproxyManager internal constructor(
             plan.groups.forEach { group ->
                 for (protocol in listOf("tcp", "udp")) {
                     add(
-                        "$tool -t mangle -A $listenerChain ${listenerDestinationMatch(plan.runtimeState)}-p $protocol --dport ${group.state.port} " +
+                        "$tool -t mangle -A $listenerChain ${tproxyListenerDestinationMatch(plan.runtimeState)}-p $protocol --dport ${group.state.port} " +
                             "-m mark ! --mark ${hex(plan.runtimeState.markPrefix)}/${hex(plan.runtimeState.markMask)} -j DROP",
                     )
                 }
@@ -1291,7 +1333,7 @@ class TproxyManager internal constructor(
             val slotChain = names.slot(slot)
             return buildList {
                 add("$tool -t mangle -N $slotChain")
-                addAll(outputRules(tool, slotChain, plan, appUid))
+                addAll(tproxyOutputRules(tool, slotChain, plan, appUid))
                 add("$tool -t mangle -N ${names.output}")
                 add("$tool -t mangle -A ${names.output} -j $slotChain")
                 // The startup guard owns position 1 until listeners and routing verify successfully.
@@ -1313,7 +1355,7 @@ class TproxyManager internal constructor(
                 add("$tool -t mangle -F $nextChain 2>/dev/null || true")
                 add("$tool -t mangle -X $nextChain 2>/dev/null || true")
                 add("$tool -t mangle -N $nextChain")
-                addAll(outputRules(tool, nextChain, plan, appUid))
+                addAll(tproxyOutputRules(tool, nextChain, plan, appUid))
                 add("$tool -t mangle -R ${names.output} 1 -j $nextChain")
                 add("$tool -t mangle -F $currentChain")
                 add("$tool -t mangle -X $currentChain")
@@ -1329,7 +1371,7 @@ class TproxyManager internal constructor(
             val slotChain = names.slot(slot)
             return buildList {
                 add("$IPV6 -t mangle -N $slotChain")
-                addAll(ipv6DnsMangleRules(slotChain, plan, appUid))
+                addAll(tproxyIpv6DnsMangleRules(slotChain, plan, appUid))
                 add("$IPV6 -t mangle -N ${names.output}")
                 add("$IPV6 -t mangle -A ${names.output} -j $slotChain")
                 // The startup guard owns position 1 until listeners and routing verify successfully.
@@ -1350,50 +1392,11 @@ class TproxyManager internal constructor(
                 add("$IPV6 -t mangle -F $nextChain 2>/dev/null || true")
                 add("$IPV6 -t mangle -X $nextChain 2>/dev/null || true")
                 add("$IPV6 -t mangle -N $nextChain")
-                addAll(ipv6DnsMangleRules(nextChain, plan, appUid))
+                addAll(tproxyIpv6DnsMangleRules(nextChain, plan, appUid))
                 add("$IPV6 -t mangle -R ${names.output} 1 -j $nextChain")
                 add("$IPV6 -t mangle -F $currentChain")
                 add("$IPV6 -t mangle -X $currentChain")
             }
-        }
-
-        /**
-         * Marks IPv6 UDP/53 packets for the `ip -6 rule fwmark ... unreachable` rule so Android's
-         * `netd` gets `ENETUNREACH` instead of `EPERM` from `ip6tables -t filter REJECT`. `netd`
-         * treats `EPERM` as a network-restricted drop and refuses to record failure stats for that
-         * server, which can deadlock DNS when the IPv4 server briefly trips `BROKEN`.
-         */
-        private fun ipv6DnsMangleRules(
-            chain: String,
-            plan: TproxyTrafficPlan,
-            appUid: Int,
-        ): List<String> = buildList {
-            val state = plan.runtimeState
-            val prefix = hex(state.markPrefix)
-            val mask = hex(state.markMask)
-            val baseMark = hex(plan.groups.single { it.isBase }.state.mark)
-            val groupMask = hex(TproxyCompatibilityDetector.GROUP_MARK_MASK)
-            add(
-                "$IPV6 -t mangle -A $chain -m owner --gid-owner $appUid " +
-                    "-m mark --mark $prefix/$mask -j MARK --set-xmark 0x0/$groupMask",
-            )
-            add("$IPV6 -t mangle -A $chain -m owner --gid-owner $appUid -j RETURN")
-            if (!state.rejectSystemIpv6Dns) return@buildList
-            add("$IPV6 -t mangle -A $chain -m owner --uid-owner $appUid -j RETURN")
-            add("$IPV6 -t mangle -A $chain -d ${loopbackCidr(IPV6)} -j RETURN")
-            uidRanges(plan.blockedUids - appUid).forEach { range ->
-                add("$IPV6 -t mangle -A $chain -m owner --uid-owner ${range.asArgument()} -j DROP")
-            }
-            outputNonLoopbackReturnedCidrs(IPV6).forEach { cidr ->
-                add("$IPV6 -t mangle -A $chain -d $cidr -j RETURN")
-            }
-            state.standDownRoutes.filter { ':' in it }.forEach { cidr ->
-                add("$IPV6 -t mangle -A $chain -d $cidr -j RETURN")
-            }
-            uidRanges(plan.bypassUids - appUid).forEach { range ->
-                add("$IPV6 -t mangle -A $chain -m owner --uid-owner ${range.asArgument()} -j RETURN")
-            }
-            add("$IPV6 -t mangle -A $chain -p udp --dport 53 -j MARK --set-xmark $baseMark/$groupMask")
         }
 
         private fun buildIpv6RejectActivationCommands(
@@ -1405,7 +1408,7 @@ class TproxyManager internal constructor(
             val slotChain = names.slot(slot)
             return buildList {
                 add("$IPV6 -t filter -N $slotChain")
-                addAll(ipv6RejectRules(slotChain, plan, appUid))
+                addAll(tproxyIpv6RejectRules(slotChain, plan, appUid))
                 add("$IPV6 -t filter -N ${names.output}")
                 add("$IPV6 -t filter -A ${names.output} -j $slotChain")
                 add("$IPV6 -t filter -I OUTPUT 1 -j ${names.output}")
@@ -1415,7 +1418,7 @@ class TproxyManager internal constructor(
                     add("$IPV6 -t filter -N ${names.prerouting}")
                     add("$IPV6 -t filter -N $forwardChain")
                     add("$IPV6 -t filter -A ${names.prerouting} -j $forwardChain")
-                    addAll(ipv6TetherRejectRules(forwardChain, plan))
+                    addAll(tproxyIpv6TetherRejectRules(forwardChain, plan))
                     add("$IPV6 -t filter -N ${names.prerouting}I")
                     add("$IPV6 -t filter -N $inputChain")
                     add("$IPV6 -t filter -A ${names.prerouting}I -j $inputChain")
@@ -1439,310 +1442,26 @@ class TproxyManager internal constructor(
                 add("$IPV6 -t filter -F $nextChain 2>/dev/null || true")
                 add("$IPV6 -t filter -X $nextChain 2>/dev/null || true")
                 add("$IPV6 -t filter -N $nextChain")
-                addAll(ipv6RejectRules(nextChain, plan, appUid))
+                addAll(tproxyIpv6RejectRules(nextChain, plan, appUid))
                 add("$IPV6 -t filter -R ${names.output} 1 -j $nextChain")
                 add("$IPV6 -t filter -F $currentChain")
                 add("$IPV6 -t filter -X $currentChain")
             }
         }
 
-        private fun ipv6RejectRules(
-            chain: String,
-            plan: TproxyTrafficPlan,
-            appUid: Int,
-        ): List<String> = buildList {
-            val reject = "REJECT --reject-with icmp6-no-route"
-            add("$IPV6 -t filter -A $chain -m owner --gid-owner $appUid -j RETURN")
-            add("$IPV6 -t filter -A $chain -m owner --uid-owner $appUid -j RETURN")
-            add("$IPV6 -t filter -A $chain -d ${loopbackCidr(IPV6)} -j RETURN")
-            uidRanges(plan.blockedUids - appUid).forEach { range ->
-                add("$IPV6 -t filter -A $chain -m owner --uid-owner ${range.asArgument()} -j $reject")
-            }
-            outputNonLoopbackReturnedCidrs(IPV6).forEach { cidr ->
-                add("$IPV6 -t filter -A $chain -d $cidr -j RETURN")
-            }
-            // With IPv6 off for the core, what Stand down hands over goes to the other VPN instead of being refused.
-            plan.runtimeState.standDownRoutes.filter { ':' in it }.forEach { cidr ->
-                add("$IPV6 -t filter -A $chain -d $cidr -j RETURN")
-            }
-            uidRanges(plan.bypassUids - appUid).forEach { range ->
-                add("$IPV6 -t filter -A $chain -m owner --uid-owner ${range.asArgument()} -j RETURN")
-            }
-            // Android's system resolver (netd) runs outside managed app UIDs. Blocking its IPv6
-            // DNS/DoT forces fallback to IPv4 (which TPROXY captures), except on IPv6-only-DNS
-            // networks (e.g. 464XLAT) where no IPv4 resolver exists.
-            // TCP uses tcp-reset so connect() gets immediate ECONNREFUSED instead of SYN-timeout
-            // hangs or EPERM; UDP/53 uses fwmark policy routing (ENETUNREACH) when available so
-            // netd records failures instead of treating EPERM as network-restricted.
-            if (plan.runtimeState.rejectSystemIpv6Dns) {
-                add("$IPV6 -t filter -A $chain -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
-                if (!plan.runtimeState.usesIpv6DnsUnreachableRouting) {
-                    add("$IPV6 -t filter -A $chain -p udp --dport 53 -j $reject")
-                }
-                add("$IPV6 -t filter -A $chain -p tcp --dport 853 -j REJECT --reject-with tcp-reset")
-            }
-            if (plan.runtimeState.bypassLan) {
-                if (!plan.runtimeState.rejectSystemIpv6Dns) {
-                    plan.routeProfileIds.toSortedSet().forEach { profileId ->
-                        val profile = appUidRangeForProfile(profileId).asArgument()
-                        for (protocol in listOf("tcp", "udp")) {
-                            add("$IPV6 -t filter -A $chain -m owner --uid-owner $profile -p $protocol --dport 53 -j $reject")
-                        }
-                    }
-                }
-                plan.groups.filter { it.isForced }.forEach { group ->
-                    uidRanges(group.uids).forEach { range ->
-                        add("$IPV6 -t filter -A $chain -m owner --uid-owner ${range.asArgument()} -j $reject")
-                    }
-                }
-                localLanCidrs(IPV6).forEach { cidr ->
-                    add("$IPV6 -t filter -A $chain -d $cidr -j RETURN")
-                }
-            }
-            plan.routeProfileIds.toSortedSet().forEach { profileId ->
-                add(
-                    "$IPV6 -t filter -A $chain -m owner --uid-owner ${appUidRangeForProfile(profileId).asArgument()} " +
-                        "-j $reject",
-                )
-            }
+        private fun validatePlan(plan: TproxyTrafficPlan, appUid: Int) {
+            require(appUid > 0)
+            require(plan.groups.isNotEmpty() && plan.groups.count { it.isBase } == 1)
+            require(plan.groups.map { it.state } == plan.runtimeState.groups)
+            require(plan.routeProfileIds.all { it >= 0 })
+            require(plan.runtimeState.tetherUpstreamInterface.let { it == null || TETHER_INTERFACE_PATTERN.matches(it) })
         }
 
-        private fun ipv6TetherRejectRules(chain: String, plan: TproxyTrafficPlan): List<String> = buildList {
-            val upstream = requireNotNull(plan.runtimeState.tetherUpstreamInterface)
-            add("$IPV6 -t filter -A $chain -i $upstream -j RETURN")
-            for (protocol in listOf("tcp", "udp")) {
-                add("$IPV6 -t filter -A $chain -p $protocol --dport 53 -j REJECT --reject-with icmp6-no-route")
-            }
+        private fun hex(value: Int): String = "0x${value.toUInt().toString(16)}"
 
-            tetherBypassCidrs(IPV6, plan.runtimeState.bypassLan, plan.runtimeState).forEach { cidr ->
-                add("$IPV6 -t filter -A $chain -d $cidr -j RETURN")
-            }
-            add("$IPV6 -t filter -A $chain -j REJECT --reject-with icmp6-no-route")
-        }
-
-        private fun outputRules(
-            tool: String,
-            chain: String,
-            plan: TproxyTrafficPlan,
-            appUid: Int,
-        ): List<String> = buildList {
-            val state = plan.runtimeState
-            val prefix = hex(state.markPrefix)
-            val mask = hex(state.markMask)
-            val base = plan.groups.single { it.isBase }
-            val baseMark = hex(base.state.mark)
-            val groupMask = hex(TproxyCompatibilityDetector.GROUP_MARK_MASK)
-            add(
-                "$tool -t mangle -A $chain -m owner --gid-owner $appUid " +
-                    "-m mark --mark $prefix/$mask -j MARK --set-xmark 0x0/$groupMask",
-            )
-            add("$tool -t mangle -A $chain -m owner --gid-owner $appUid -j RETURN")
-            add("$tool -t mangle -A $chain -m owner --uid-owner $appUid -j RETURN")
-            state.groups.forEach { group ->
-                for (protocol in listOf("tcp", "udp")) {
-                    add(
-                        "$tool -t mangle -A $chain ${
-                            localDestinationMatch(state)
-                        } -p $protocol " +
-                            "--dport ${group.port} -j DROP",
-                    )
-                }
-            }
-            add("$tool -t mangle -A $chain -d ${loopbackCidr(tool)} -j RETURN")
-            uidRanges(plan.blockedUids - appUid).forEach { range ->
-                add("$tool -t mangle -A $chain -m owner --uid-owner ${range.asArgument()} -j DROP")
-            }
-            outputNonLoopbackReturnedCidrs(tool).forEach { cidr ->
-                add("$tool -t mangle -A $chain -d $cidr -j RETURN")
-            }
-            // Stand down hands everything the other VPN routes, DNS included, to it. The rules below
-            // stay in place, so verification and a later resume see the usual chain.
-            state.standDownRoutes.filter { (':' in it) == (tool == IPV6) }.forEach { cidr ->
-                add("$tool -t mangle -A $chain -d $cidr -j RETURN")
-            }
-            uidRanges(plan.bypassUids - appUid).forEach { range ->
-                add("$tool -t mangle -A $chain -m owner --uid-owner ${range.asArgument()} -j RETURN")
-            }
-            val (forcedGroups, ruleGroups) = plan.groups.filterNot { it.isBase }.partition { it.isForced }
-            forcedGroups.forEach { group ->
-                uidRanges(group.uids).forEach { range ->
-                    for (protocol in listOf("tcp", "udp")) {
-                        val match = "-m owner --uid-owner ${range.asArgument()} -p $protocol --dport 53"
-                        add("$tool -t mangle -A $chain $match -j MARK --set-xmark ${hex(group.state.mark)}/$groupMask")
-                        add("$tool -t mangle -A $chain $match -j RETURN")
-                    }
-                }
-            }
-            if (state.dnsProxyActive) {
-                // The root dnsproxyd proxy intercepts Android's system resolver per-UID, so leave
-                // netd (UID 0) unmarked for bypassed apps while still capturing direct port-53
-                // sockets from managed app ranges ahead of LAN bypass.
-                plan.routeProfileIds.toSortedSet().forEach { profileId ->
-                    val range = appUidRangeForProfile(profileId).asArgument()
-                    for (protocol in listOf("tcp", "udp")) {
-                        add(
-                            "$tool -t mangle -A $chain -m owner --uid-owner $range " +
-                                "-p $protocol --dport 53 -j MARK --set-xmark $baseMark/$groupMask",
-                        )
-                    }
-                }
-            } else {
-                // Android sends application DNS through a system resolver UID outside the managed app ranges.
-                for (protocol in listOf("tcp", "udp")) {
-                    add("$tool -t mangle -A $chain -p $protocol --dport 53 -j MARK --set-xmark $baseMark/$groupMask")
-                }
-            }
-            // Forced groups ignore routing rules, LAN bypass included, so they are marked before it.
-            // DNS is already marked by now and keeps going to the core.
-            forcedGroups.forEach { group ->
-                uidRanges(group.uids).forEach { range ->
-                    addMarkRules(tool, chain, range, group.state.mark, groupMask)
-                }
-            }
-            if (state.bypassLan) {
-                localLanCidrs(tool, state).forEach { cidr ->
-                    add("$tool -t mangle -A $chain -d $cidr -m mark ! --mark $prefix/$mask -j RETURN")
-                }
-            }
-            // Auto-routing leaves another VPN's own networks to it, the same way as the LAN.
-            subtractCidrs(
-                state.otherVpnRoutes.filter { (':' in it) == (tool == IPV6) },
-                activeFakeDnsCidrs(state, tool),
-            ).forEach { cidr ->
-                add("$tool -t mangle -A $chain -d $cidr -m mark ! --mark $prefix/$mask -j RETURN")
-            }
-            ruleGroups.forEach { group ->
-                uidRanges(group.uids).forEach { range ->
-                    addMarkRules(tool, chain, range, group.state.mark, groupMask)
-                }
-            }
-            add("$tool -t mangle -A $chain -m mark --mark $prefix/$mask -j RETURN")
-            plan.routeProfileIds.toSortedSet().forEach { profileId ->
-                addMarkRules(tool, chain, appUidRangeForProfile(profileId), base.state.mark, groupMask)
-            }
-            add("$tool -t mangle -A $chain -m mark --mark $prefix/$mask -j RETURN")
-            plan.routeProfileIds.toSortedSet().forEach { profileId ->
-                val range = appUidRangeForProfile(profileId)
-                add("$tool -t mangle -A $chain -m owner --uid-owner ${range.asArgument()} -j DROP")
-            }
-        }
-
-        private fun MutableList<String>.addMarkRules(
-            tool: String,
-            chain: String,
-            range: IntRange,
-            mark: Int,
-            markMask: String,
-        ) {
-            val markHex = hex(mark)
-            for (protocol in listOf("tcp", "udp")) {
-                add(
-                    "$tool -t mangle -A $chain -m owner --uid-owner ${range.asArgument()} -p $protocol " +
-                        "-j MARK --set-xmark $markHex/$markMask",
-                )
-            }
-        }
-
-        private fun localDestinationMatch(state: TproxyRuntimeState): String = if (state.ipv6Enabled || state.tetherUpstreamInterface != null) "-o lo" else "-d 127.0.0.0/8"
-
-        private fun canonicalLocalDestinationMatch(state: TproxyRuntimeState, protocol: String): String = "${localDestinationMatch(state)} -p $protocol"
-
-        private fun listenerDestinationMatch(state: TproxyRuntimeState): String = if (state.ipv6Enabled || state.tetherUpstreamInterface != null) "" else "-d 127.0.0.0/8 "
-
-        private fun tproxyOnIp(tool: String, ipv6Enabled: Boolean, acceptNonLoopback: Boolean = false): String = when {
-            tool == IPV6 -> "::"
-            ipv6Enabled || acceptNonLoopback -> "0.0.0.0"
-            else -> "127.0.0.1"
-        }
-
-        private fun activeFakeDnsCidrs(state: TproxyRuntimeState?, tool: String): List<String> {
-            if (state == null) return emptyList()
-            return if (tool == IPV6) {
-                listOfNotNull(state.fakeDnsIpv6Pool.takeIf { state.ipv6Enabled })
-            } else {
-                listOfNotNull(state.fakeDnsIpv4Pool)
-            }
-        }
-
-        private fun tetherBypassCidrs(
-            tool: String,
-            bypassLan: Boolean,
-            state: TproxyRuntimeState? = null,
-        ): List<String> {
-            val excluded = activeFakeDnsCidrs(state, tool)
-            return if (tool == IPV6) {
-                IPV6_ALWAYS_BYPASS_CIDRS + subtractCidrs(IPV6_LAN_CIDRS.takeIf { bypassLan }.orEmpty(), excluded)
-            } else {
-                IPV4_ALWAYS_BYPASS_CIDRS + subtractCidrs(IPV4_LAN_CIDRS.takeIf { bypassLan }.orEmpty(), excluded)
-            }
-        }
-
-        private fun localLanCidrs(tool: String, state: TproxyRuntimeState? = null): List<String> {
-            val base = if (tool == IPV6) {
-                IPV6_LAN_CIDRS + "fe80::/10"
-            } else {
-                IPV4_LAN_CIDRS + "169.254.0.0/16"
-            }
-            return subtractCidrs(base, activeFakeDnsCidrs(state, tool))
-        }
-
-        private val IPV4_ALWAYS_BYPASS_CIDRS = listOf(
-            "0.0.0.0/8",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "224.0.0.0/4",
-            "240.0.0.0/4",
-        )
-        private val IPV4_LAN_CIDRS = listOf("10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16")
-        private val IPV6_ALWAYS_BYPASS_CIDRS = listOf("::/128", "::1/128", "fe80::/10", "ff00::/8")
-        private val IPV6_LAN_CIDRS = listOf("fc00::/7")
+        private val TETHER_INTERFACE_PATTERN = Regex("[A-Za-z0-9_.:-]{1,15}")
     }
 }
-
-private fun loopbackCidr(tool: String): String = if (tool == IPV6) "::1/128" else "127.0.0.0/8"
-
-private fun outputNonLoopbackReturnedCidrs(tool: String): List<String> = if (tool == IPV6) {
-    listOf("ff00::/8")
-} else {
-    listOf("224.0.0.0/4", "255.255.255.255/32")
-}
-
-// Groups that skip routing rules: always-proxied apps and apps forced through a server.
-private val TproxyTrafficGroup.isForced: Boolean
-    get() = !isBase && state.routeKey < 0 && state.routeKey != Long.MIN_VALUE
-
-private fun uidRanges(uids: Set<Int>): List<IntRange> {
-    val sorted = uids.filter(::isApplicationUid).toSortedSet()
-    if (sorted.isEmpty()) return emptyList()
-    val ranges = mutableListOf<IntRange>()
-    var start = sorted.first()
-    var previous = start
-    sorted.drop(1).forEach { uid ->
-        if (uid == previous + 1) {
-            previous = uid
-        } else {
-            ranges += start..previous
-            start = uid
-            previous = uid
-        }
-    }
-    ranges += start..previous
-    return ranges
-}
-
-private fun validatePlan(plan: TproxyTrafficPlan, appUid: Int) {
-    require(appUid > 0)
-    require(plan.groups.isNotEmpty() && plan.groups.count { it.isBase } == 1)
-    require(plan.groups.map { it.state } == plan.runtimeState.groups)
-    require(plan.routeProfileIds.all { it >= 0 })
-    require(plan.runtimeState.tetherUpstreamInterface.let { it == null || TETHER_INTERFACE_PATTERN.matches(it) })
-}
-
-private fun IntRange.asArgument(): String = if (first == last) first.toString() else "$first-$last"
-
-private fun hex(value: Int): String = "0x${value.toUInt().toString(16)}"
-
-private val TETHER_INTERFACE_PATTERN = Regex("[A-Za-z0-9_.:-]{1,15}")
 
 private fun chainNames(appUid: Int): ChainNames {
     require(appUid > 0)

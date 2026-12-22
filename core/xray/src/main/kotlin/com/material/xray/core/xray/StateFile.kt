@@ -41,6 +41,8 @@ data class TproxyRuntimeState(
     /** Active FakeDNS CIDR pools carved out of LAN bypass when FakeDNS is enabled. */
     val fakeDnsIpv4Pool: String? = null,
     val fakeDnsIpv6Pool: String? = null,
+    /** Whether proxied TCP connections persist their TPROXY group mark in conntrack for ownerless `TIME_WAIT` packets. */
+    val connmarkTracking: Boolean = false,
 ) {
     val tetherIngress: TetherIngressState
         get() = tetherUpstreamInterface?.let { TetherIngressState.Active(it, dynamicLocalAddresses) }
