@@ -661,6 +661,66 @@ class TunManagerTest {
         assertEquals(1, shProcess("$fakeIp\n$command").start().waitFor())
     }
 
+    @Test
+    fun `routing setup tolerates unallocated FIB tables on Linux 6 kernels while failing on real flush errors`() = runTest {
+        val commands = mutableListOf<String>()
+        val manager = TunManager { command ->
+            commands += command
+            successfulCommand()
+        }
+        val result = manager.applyRouting(
+            tunName = "wlan1",
+            fwmark = 255,
+            routeTable = 100,
+            bypassTable = 101,
+            physicalRoute = TunManager.PhysicalRoute("wlan0", "192.0.2.1", "main"),
+            allowIpv6 = false,
+            bypassUids = emptySet(),
+        )
+        assertTrue(result.success)
+        val mainSetupCommand = commands[1]
+        val firewallMocks = """
+            iptables() { case "${'$'}*" in *"-S"*) echo "-P OUTPUT ACCEPT"; return 0;; *) return 1;; esac; }
+            ip6tables() { case "${'$'}*" in *"-S"*) echo "-P OUTPUT ACCEPT"; return 0;; *) return 1;; esac; }
+        """.trimIndent()
+        val unallocatedTableIp = """
+            $firewallMocks
+            ip() {
+                case "${'$'}*" in
+                    *"route flush table"*)
+                        echo "Error: ipv4: FIB table does not exist." >&2
+                        return 2
+                        ;;
+                esac
+                return 0
+            }
+        """.trimIndent()
+        val permissionDeniedIp = """
+            $firewallMocks
+            ip() {
+                case "${'$'}*" in
+                    *"route flush table"*)
+                        echo "RTNETLINK answers: Operation not permitted" >&2
+                        return 2
+                        ;;
+                esac
+                return 0
+            }
+        """.trimIndent()
+
+        val okProc = shProcess("$unallocatedTableIp\n$mainSetupCommand").redirectErrorStream(true).start()
+        okProc.outputStream.close()
+        val okOut = okProc.inputStream.bufferedReader().readText()
+        assertTrue("Timed out running unallocatedTableIp: $okOut", okProc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals("Unexpected failure: $okOut", 0, okProc.exitValue())
+
+        val errProc = shProcess("$permissionDeniedIp\n$mainSetupCommand").redirectErrorStream(true).start()
+        errProc.outputStream.close()
+        val errOut = errProc.inputStream.bufferedReader().readText()
+        assertTrue("Timed out running permissionDeniedIp: $errOut", errProc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue(errProc.exitValue() != 0)
+    }
+
     private fun shProcess(command: String, syntaxOnly: Boolean = false): ProcessBuilder {
         val flag = if (syntaxOnly) "-n -c" else "-c"
         return ProcessBuilder("sh", "-c", "set -f; IFS=; exec sh $flag \$MXRAY_TEST_CMD").apply {

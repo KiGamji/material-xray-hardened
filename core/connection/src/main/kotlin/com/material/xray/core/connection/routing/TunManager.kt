@@ -858,7 +858,10 @@ class TunManager internal constructor(
     }
 
     private fun flushRouteTablesCommand(routeTables: List<Int>, routeCommand: String): String = routeTables.distinct()
-        .map { table -> "$routeCommand flush table $table 2>/dev/null" }.shellAnd()
+        .map { table ->
+            "{ flush_err=\$($routeCommand flush table $table 2>&1 >/dev/null) || " +
+                "case \"\$flush_err\" in *'FIB table does not exist'*) true;; *) false;; esac; }"
+        }.shellAnd()
 
     private fun removeManagedRoutingTablesCommand(routeTables: List<Int>, ruleCommand: String): String {
         val tables = routeTables.distinct().joinToString(" ")

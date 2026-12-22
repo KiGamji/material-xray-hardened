@@ -409,8 +409,8 @@ class TproxyManager internal constructor(
         add("ip rule show")
         if (state.usesIpv6Routing) add("ip -6 rule show")
         add("printf '\\n$ACTIVATION_INSPECTION_SEPARATOR\\n'")
-        add("ip route show table ${state.routeTable}")
-        if (state.usesIpv6Routing) add("ip -6 route show table ${state.routeTable}")
+        add(showOptionalRouteTableCommand("ip", state.routeTable))
+        if (state.usesIpv6Routing) add(showOptionalRouteTableCommand("ip -6", state.routeTable))
     }.joinToString(" && ")
 
     internal fun guardRemovalRestoreCommand(includeFilterTables: Boolean): String {
@@ -961,7 +961,7 @@ class TproxyManager internal constructor(
                         )
                     }
                     table?.let { routeTable ->
-                        add("routes=\$($ipCommand route show table $routeTable) || false")
+                        add("routes=\$(${showOptionalRouteTableCommand(ipCommand, routeTable)}) || false")
                         add("[ -z \"\$routes\" ]")
                     }
                 }
@@ -1860,6 +1860,10 @@ private data class BatchedDeletion(
 fun shouldRejectSystemIpv6Dns(networkDnsServers: List<String>): Boolean = networkDnsServers.isEmpty() || networkDnsServers.any { ':' !in it }
 
 private const val IPV6_UNREACHABLE_PROBE_TABLE = 19_600
+private fun showOptionalRouteTableCommand(ipCommand: String, table: Int): String = "{ route_out=\$($ipCommand route show table $table 2>&1) && " +
+    "{ [ -z \"\$route_out\" ] || printf '%s\\n' \"\$route_out\"; } || " +
+    "case \"\$route_out\" in *'FIB table does not exist'*) true;; *) printf '%s\\n' \"\$route_out\" >&2; false;; esac; }"
+
 private const val IPV6_UNREACHABLE_PROBE_PRIORITY = 9_989
 private const val IPV6_UNREACHABLE_PROBE_UID = 99_998
 private const val IPV6_UNREACHABLE_PROBE_FWMARK = "0x08000000/0x18000000"
@@ -1919,7 +1923,7 @@ private fun ipv6UnreachableUpdate(plan: TproxyTrafficPlan, appUid: Int): String 
     val markPrefix = "0x${state.markPrefix.toUInt().toString(16)}"
     val markMask = "0x${state.markMask.toUInt().toString(16)}"
     val removeOld = "newline='\n'; ip_rules=\$(ip -6 rule show 2>/dev/null) || exit 1; " +
-        "ip_routes=\$(ip -6 route show table $table 2>/dev/null) || exit 1; " +
+        "ip_routes=\$(${showOptionalRouteTableCommand("ip -6", table)}) || exit 1; " +
         "ip_batch=; set -f; ip_ifs=\$IFS; IFS=\$newline; " +
         "for line in \$ip_rules; do case \" \$line \" in " +
         "\" $priority:\"*\"iif lo uidrange \"*\" lookup $table \"*) " +
