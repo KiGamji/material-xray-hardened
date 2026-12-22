@@ -70,7 +70,11 @@ class ConnectionStateCoordinator {
 
     fun markDisconnected() = commit(ConnectionState.Disconnected)
 
-    fun markError(message: String, retryable: Boolean = true) = commit(ConnectionState.Error(message, retryable))
+    fun markError(
+        message: String,
+        retryable: Boolean = true,
+        failClosedLockdown: Boolean = false,
+    ) = commit(ConnectionState.Error(message, retryable, failClosedLockdown))
 
     @Synchronized
     fun beginConnectionProgress(progress: ConnectionProgress): Long {

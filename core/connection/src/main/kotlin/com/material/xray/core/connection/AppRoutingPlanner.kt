@@ -60,6 +60,7 @@ class AppRoutingPlanner(
     private val serverAddressResolver: ServerAddressResolver,
     private val log: LogBuffer,
     private val bypassCaptivePortal: suspend () -> Boolean = { true },
+    private val discoverAllProfiles: suspend () -> Boolean = { false },
 ) : RoutingPlanBuilder {
     override suspend fun build(
         baseRouteTable: Int,
@@ -69,7 +70,7 @@ class AppRoutingPlanner(
         defaultProxyServer: ServerConfig?,
         allowIpv6: Boolean,
     ): AppRoutingPlan {
-        val appSnapshot = appInventory.loadRoutingSnapshot()
+        val appSnapshot = appInventory.loadRoutingSnapshot(discoverAllProfiles = discoverAllProfiles())
         val assignments = appBypassDao.getAll()
         val installedAppsByKey = appSnapshot.apps.associateBy { it.appKey }
         val assignmentsWithUid = assignments.mapNotNull { assignment ->

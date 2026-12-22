@@ -21,5 +21,6 @@ sealed interface ConnectionState {
     data class Error(
         val message: String,
         val retryable: Boolean = true,
+        val failClosedLockdown: Boolean = false,
     ) : ConnectionState
 }

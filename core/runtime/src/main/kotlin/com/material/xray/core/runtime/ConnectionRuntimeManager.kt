@@ -3,6 +3,7 @@ package com.material.xray.core.runtime
 import android.content.Context
 import android.os.SystemClock
 import com.material.xray.core.android.locale.localizedString
+import com.material.xray.core.android.platform.deviceProtectedContext
 import com.material.xray.core.common.connection.ConnectionStateCoordinator
 import com.material.xray.core.common.log.LogBuffer
 import com.material.xray.core.common.log.LogSource
@@ -95,7 +96,11 @@ class ConnectionRuntimeManager(
     }
 
     private suspend fun detectRuntime(): RuntimeDetection? = withContext(ioDispatcher) {
-        val persistedState = stateFile.read()
+        val ceState = stateFile.read()
+        val deContext = context.deviceProtectedContext()
+        val deState = if (ceState == null && deContext !== context) appStateFile(deContext).read() else null
+        val persistedState = ceState ?: deState
+        if (deState != null) return@withContext RuntimeDetection.RecordedRootRuntime
         if (!settingsRepository.useRootService.first() && !persistedState.hasPersistedGuard()) return@withContext null
         val activeTunName = persistedState
             ?.tunName

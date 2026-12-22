@@ -28,4 +28,22 @@ class RecoveryResetManagerTest {
     fun `unreadable runtime record blocks data reset`() {
         assertEquals(RootCleanupDecision.Unsafe, rootCleanupDecision(XrayStateReadResult.Unreadable))
     }
+
+    @Test
+    fun `combined CE and DE cleanup decision chooses strictest requirement`() {
+        val rootState = XrayStateReadResult.Present(XrayState(physicalInterface = "wlan0"))
+        val vpnState = XrayStateReadResult.Present(XrayState(physicalInterface = VPN_SERVICE_INTERFACE_LABEL))
+        assertEquals(
+            RootCleanupDecision.Required,
+            combinedRootCleanupDecision(XrayStateReadResult.Absent, rootState),
+        )
+        assertEquals(
+            RootCleanupDecision.Unsafe,
+            combinedRootCleanupDecision(rootState, XrayStateReadResult.Unreadable),
+        )
+        assertEquals(
+            RootCleanupDecision.None,
+            combinedRootCleanupDecision(vpnState, XrayStateReadResult.Absent),
+        )
+    }
 }

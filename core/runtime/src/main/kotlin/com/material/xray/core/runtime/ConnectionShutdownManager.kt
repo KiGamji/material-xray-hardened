@@ -45,7 +45,7 @@ class ConnectionShutdownManager(
 
         stateCoordinator.markDisconnecting()
         try {
-            forceDisconnect()
+            XrayService.disconnect(context, force = false)
         } catch (error: IllegalStateException) {
             markStopFailure()
             throw error
@@ -84,8 +84,9 @@ internal fun ConnectionState.requiresRuntimeDisconnect(): Boolean = when (this) 
     -> true
 
     ConnectionState.Disconnected,
-    is ConnectionState.Error,
     is ConnectionState.InterfaceBusy,
     is ConnectionState.RestartRequired,
     -> false
+
+    is ConnectionState.Error -> failClosedLockdown
 }

@@ -279,9 +279,9 @@ class DirectBootMirrorUpdater(
         val deContext = context.deviceProtectedContext()
         val env = AndroidConnectionEnvironment(deContext)
         ServerAddressResolver(
-            platformDns = AndroidPlatformDns(context),
+            platformDns = AndroidPlatformDns(deContext),
             lastKnownFile = File(deContext.noBackupFilesDir, "server_addresses.json"),
-            directDnsServers = env::networkDnsServers,
+            directDnsServers = env::directResolverDnsServers,
         )
     }
 
@@ -289,10 +289,11 @@ class DirectBootMirrorUpdater(
         scope.launch(ioDispatcher) {
             databaseOpenChecker.awaitReadable()
             combine(
-                settingsRepository.settingsSnapshot,
-                settingsRepository.lastServerId,
+                settingsRepository.preferencesChanged,
                 appBypassDao.observeAll(),
-            ) { _, _, _ -> Unit }.collectLatest {
+                serverRepository.observeAll(),
+                subscriptionRepository.observeAll(),
+            ) { _, _, _, _ -> Unit }.collectLatest {
                 refreshNow()
             }
         }
@@ -334,6 +335,7 @@ class DirectBootMirrorUpdater(
                 serverAddressResolver = resolver,
                 log = log,
                 bypassCaptivePortal = { runtimeSettings.bypassCaptivePortal },
+                discoverAllProfiles = { true },
             )
             val usesProxyDefault = (runtimeSettings.routingFallbackOutbound ?: runtimeSettings.defaultOutbound) == XrayOutbound.Proxy
             val plan = planner.build(

@@ -81,10 +81,16 @@ class SettingsRuntimeManager(
         if (!enabled) {
             settingsRepository.setUseRootService(false)
             directBootMirrorUpdater.refreshNow()
-            if (stateCoordinator.state.value is ConnectionState.Disconnected) {
-                XrayService.syncRootLockdown(context)
-            } else {
-                reloadActiveConnectionIfConnected(includeWaitingForNetwork = true)
+            when (val state = stateCoordinator.state.value) {
+                is ConnectionState.Disconnected -> XrayService.syncRootLockdown(context)
+
+                is ConnectionState.Error -> if (state.failClosedLockdown) {
+                    reloadActiveConnectionIfConnected(includeWaitingForNetwork = true)
+                } else {
+                    XrayService.syncRootLockdown(context)
+                }
+
+                else -> reloadActiveConnectionIfConnected(includeWaitingForNetwork = true)
             }
             return@withLock true
         }
@@ -102,7 +108,7 @@ class SettingsRuntimeManager(
     suspend fun setBlockConnectionsWithoutVpn(enabled: Boolean) {
         settingsRepository.setBlockConnectionsWithoutVpn(enabled)
         directBootMirrorUpdater.refreshNow()
-        if (settingsRepository.useRootService.first()) {
+        if (settingsRepository.useRootService.first() || rootShell.isOpen()) {
             XrayService.syncRootLockdown(context)
         }
     }
@@ -212,7 +218,8 @@ class SettingsRuntimeManager(
         val state = stateCoordinator.state.value
         val shouldReload = state is ConnectionState.Connected ||
             state is ConnectionState.ApplyingRoutingChanges ||
-            (includeWaitingForNetwork && state is ConnectionState.WaitingForNetwork)
+            (includeWaitingForNetwork && state is ConnectionState.WaitingForNetwork) ||
+            (includeWaitingForNetwork && state is ConnectionState.Error && state.failClosedLockdown)
         if (shouldReload) {
             XrayService.reload(context)
         }

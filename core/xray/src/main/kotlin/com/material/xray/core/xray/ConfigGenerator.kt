@@ -291,11 +291,16 @@ class ConfigGenerator {
 
         val patched = original.toMutableMap()
         patched["inbounds"] = buildJsonArray { effectiveInbounds.forEach { add(it.toJson(effectiveSniffingMode)) } }
-        (original["routing"] as? JsonObject)?.let { routing ->
-            patched["routing"] = rewriteRoutingInboundTags(routing, replacedInboundTags, dataInboundTags)
+        val rewrittenRouting = (original["routing"] as? JsonObject)?.let { routing ->
+            rewriteRoutingInboundTags(routing, replacedInboundTags, dataInboundTags)
         }
-        (original["outbounds"] as? JsonArray)?.let { outbounds ->
-            val migrated = migrateLegacyOutbounds(outbounds)
+        val migratedOutbounds = (original["outbounds"] as? JsonArray)?.let(::migrateLegacyOutbounds)
+        ensureDnsProxyRoutingRule(
+            routing = rewrittenRouting,
+            effectiveInbounds = effectiveInbounds,
+            outbounds = migratedOutbounds,
+        )?.let { patched["routing"] = it }
+        migratedOutbounds?.let { migrated ->
             patched["outbounds"] = if (outboundMark != null || !outboundInterface.isNullOrBlank() || clearOutboundInterfaces) {
                 patchSockoptRouting(
                     outbounds = migrated,

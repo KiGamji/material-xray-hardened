@@ -1,7 +1,9 @@
 package com.material.xray.core.runtime
 
 import android.content.Intent
+import com.material.xray.core.common.connection.PendingRoutingChange
 import com.material.xray.core.connection.routing.TunManager
+import com.material.xray.core.model.ConnectionState
 import com.material.xray.core.model.LocalProxySettings
 import com.material.xray.core.model.OtherVpnMode
 import com.material.xray.core.model.Protocol
@@ -181,6 +183,43 @@ class DirectBootMirrorTest {
                 action = Intent.ACTION_LOCKED_BOOT_COMPLETED,
                 userUnlocked = false,
                 snapshot = rootlessAutoConnect,
+            ),
+        )
+    }
+
+    @Test
+    fun `fail-closed Error requires runtime disconnect and syncs app routing changes into MXKS`() {
+        val failClosedError = ConnectionState.Error("Root access denied", retryable = true, failClosedLockdown = true)
+        val plainError = ConnectionState.Error("Invalid server", retryable = false, failClosedLockdown = false)
+        assertTrue(failClosedError.requiresRuntimeDisconnect())
+        assertFalse(plainError.requiresRuntimeDisconnect())
+
+        assertTrue(
+            shouldSyncInactiveRootLockdown(
+                change = PendingRoutingChange.APP_ROUTING,
+                state = failClosedError,
+                rootShellOpen = false,
+            ),
+        )
+        assertTrue(
+            shouldSyncInactiveRootLockdown(
+                change = PendingRoutingChange.APP_ROUTING,
+                state = ConnectionState.Disconnected,
+                rootShellOpen = true,
+            ),
+        )
+        assertFalse(
+            shouldSyncInactiveRootLockdown(
+                change = PendingRoutingChange.XRAY_ROUTING,
+                state = ConnectionState.Disconnected,
+                rootShellOpen = true,
+            ),
+        )
+        assertFalse(
+            shouldSyncInactiveRootLockdown(
+                change = PendingRoutingChange.APP_ROUTING,
+                state = ConnectionState.Disconnected,
+                rootShellOpen = false,
             ),
         )
     }

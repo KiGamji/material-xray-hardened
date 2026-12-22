@@ -68,8 +68,10 @@ class AppInventory(
         onProgress = onProgress,
     )
 
-    override suspend fun loadRoutingSnapshot(): RoutableAppSnapshot = withContext(ioDispatcher) {
-        val snapshot = loadSnapshot(includeUiMetadata = false)
+    override suspend fun loadRoutingSnapshot(): RoutableAppSnapshot = loadRoutingSnapshot(discoverAllProfiles = false)
+
+    override suspend fun loadRoutingSnapshot(discoverAllProfiles: Boolean): RoutableAppSnapshot = withContext(ioDispatcher) {
+        val snapshot = loadSnapshot(includeUiMetadata = false, discoverAllProfiles = discoverAllProfiles)
         val portalPackages = resolveCaptivePortalLoginPackages(context.packageManager)
         val matchedPackages = mutableSetOf<String>()
         val portalUids = buildSet {
@@ -133,12 +135,19 @@ class AppInventory(
     private suspend fun loadSnapshot(
         includeUiMetadata: Boolean,
         includeRootProfileNames: Boolean = false,
+        discoverAllProfiles: Boolean = false,
         onProgress: ((processed: Int, total: Int) -> Unit)? = null,
     ): AppInventorySnapshot = withContext(ioDispatcher) {
         val pm = context.packageManager
         val currentProfileId = profileIdForUid(context.applicationInfo.uid)
         val profiles = userProfiles()
-        val rootUsersOutput = if (includeRootProfileNames || rootShell.isOpen()) {
+        if ((includeRootProfileNames || discoverAllProfiles) && !rootShell.isOpen()) {
+            try {
+                rootShell.open(RootShell.NetworkNamespace.INIT)
+            } catch (_: Exception) {
+            }
+        }
+        val rootUsersOutput = if (includeRootProfileNames || discoverAllProfiles || rootShell.isOpen()) {
             runCatching { rootShell.execute("pm list users") }.getOrNull()?.takeIf { it.isSuccess }?.output
         } else {
             null

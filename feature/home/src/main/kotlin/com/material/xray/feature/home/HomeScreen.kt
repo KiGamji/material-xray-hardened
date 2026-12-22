@@ -1207,15 +1207,19 @@ private fun buildConnectionUiState(
 ): ConnectionUiState {
     val isConnected = connectionState is ConnectionState.Connected
     val isWaitingForNetwork = connectionState is ConnectionState.WaitingForNetwork
+    val isFailClosedError = connectionState is ConnectionState.Error && connectionState.failClosedLockdown
     val isRestartRequired = connectionState is ConnectionState.RestartRequired
     val isInterfaceBusy = connectionState is ConnectionState.InterfaceBusy
     val isTransitioning = connectionState.isTransitioning()
     val selectedServerName = selectedServer?.name ?: stringResource(R.string.home_no_server_selected)
-    val stopLike = ((isConnected || isWaitingForNetwork) && !alwaysOnVpn) || isRestartRequired || isInterfaceBusy
+    val stopLike = ((isConnected || isWaitingForNetwork || isFailClosedError) && !alwaysOnVpn) ||
+        isRestartRequired ||
+        isInterfaceBusy
 
     return ConnectionUiState(
         isConnected = isConnected,
         isWaitingForNetwork = isWaitingForNetwork,
+        isFailClosedError = isFailClosedError,
         isRestartRequired = isRestartRequired,
         isInterfaceBusy = isInterfaceBusy,
         isTransitioning = isTransitioning,
@@ -1275,6 +1279,7 @@ private data class HomeUiState(
 private data class ConnectionUiState(
     val isConnected: Boolean,
     val isWaitingForNetwork: Boolean,
+    val isFailClosedError: Boolean = false,
     val isRestartRequired: Boolean,
     val isInterfaceBusy: Boolean,
     val isTransitioning: Boolean,
@@ -1483,6 +1488,7 @@ private fun ConnectionButton(
         canStart ||
             state.isConnected ||
             state.isWaitingForNetwork ||
+            state.isFailClosedError ||
             state.isRestartRequired ||
             state.isInterfaceBusy
         ) &&
@@ -1530,7 +1536,7 @@ private fun ConnectionButton(
                 Text(
                     text = stringResource(
                         connectionActionLabel(
-                            isStoppable = state.isConnected || state.isWaitingForNetwork,
+                            isStoppable = state.isConnected || state.isWaitingForNetwork || state.isFailClosedError,
                             isAlwaysOnVpn = state.isConnected && state.isAlwaysOnVpn,
                             isRestartRequired = state.isRestartRequired,
                             isInterfaceBusy = state.isInterfaceBusy,
@@ -1646,13 +1652,14 @@ private fun ConnectionFab(
         canStart ||
             state.isConnected ||
             state.isWaitingForNetwork ||
+            state.isFailClosedError ||
             state.isRestartRequired ||
             state.isInterfaceBusy
         ) &&
         !state.isTransitioning
     val actionLabel = stringResource(
         connectionActionLabel(
-            isStoppable = state.isConnected || state.isWaitingForNetwork,
+            isStoppable = state.isConnected || state.isWaitingForNetwork || state.isFailClosedError,
             isAlwaysOnVpn = state.isConnected && state.isAlwaysOnVpn,
             isRestartRequired = state.isRestartRequired,
             isInterfaceBusy = state.isInterfaceBusy,
@@ -1694,7 +1701,7 @@ private fun ConnectionFab(
             } else {
                 Icon(
                     imageVector = connectionActionIcon(
-                        isStoppable = state.isConnected || state.isWaitingForNetwork,
+                        isStoppable = state.isConnected || state.isWaitingForNetwork || state.isFailClosedError,
                         isAlwaysOnVpn = state.isConnected && state.isAlwaysOnVpn,
                         isRestartRequired = state.isRestartRequired,
                         isInterfaceBusy = state.isInterfaceBusy,
@@ -1777,7 +1784,7 @@ private fun ConnectionUiState.handleClick(
             disconnect()
         }
 
-        isConnected || isWaitingForNetwork -> disconnect()
+        isConnected || isWaitingForNetwork || isFailClosedError -> disconnect()
 
         !isTransitioning && needsVpnConsent -> connectVpn()
 

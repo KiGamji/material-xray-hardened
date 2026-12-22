@@ -33,6 +33,7 @@ import com.material.xray.core.data.app.AppInventorySource
 import com.material.xray.core.data.parser.SubscriptionDeviceIdentity
 import com.material.xray.core.data.platform.BackupStorage
 import com.material.xray.core.data.platform.LauncherIconSwitcher
+import com.material.xray.core.data.platform.RootRuntimeSync
 import com.material.xray.core.data.repository.AppUpdateDataStore
 import com.material.xray.core.data.repository.BackupSection
 import com.material.xray.core.data.repository.SettingsDataStore
@@ -43,6 +44,7 @@ import com.material.xray.core.network.NetworkLinkProbe
 import com.material.xray.core.runtime.AppUpdateScheduler
 import com.material.xray.core.runtime.ConnectionShutdownManager
 import com.material.xray.core.runtime.LogcatEcho
+import com.material.xray.core.runtime.RootRuntimeSyncManager
 import com.material.xray.core.runtime.RoutingChangeManager
 import com.material.xray.core.telemetry.DiagnosticsConsentMirror
 import com.material.xray.core.telemetry.TelemetryClient
@@ -136,6 +138,7 @@ class KoinGraphTest {
             SubscriptionDeviceIdentity::class to AndroidSubscriptionDeviceIdentity::class,
             BackupStorage::class to ContentResolverBackupStorage::class,
             LauncherIconSwitcher::class to LauncherIconManager::class,
+            RootRuntimeSync::class to RootRuntimeSyncManager::class,
             AppInventorySource::class to AppInventory::class,
             BackupSection::class to XrayCoreUpdateBackupSection::class,
             XrayCoreProvisioner::class to XrayCoreRequirementProvisioner::class,

@@ -1,6 +1,7 @@
 package com.material.xray.core.runtime
 
 import android.content.Context
+import com.material.xray.core.android.platform.deviceProtectedContext
 import com.material.xray.core.common.connection.ConnectionStateCoordinator
 import com.material.xray.core.connection.VPN_SERVICE_INTERFACE_LABEL
 import com.material.xray.core.connection.routing.RootKillSwitch
@@ -37,26 +38,27 @@ class RecoveryResetManager(
         }
 
         return withContext(ioDispatcher) {
+            val deContext = context.deviceProtectedContext()
             val mirrorSnapshot = directBootMirror.read()
-            directBootMirror.clear()
             val recorded = appStateFile(context).readResult()
-            when (rootCleanupDecision(recorded)) {
+            val deRecorded = if (deContext !== context) appStateFile(deContext).readResult() else XrayStateReadResult.Absent
+            val decision = combinedRootCleanupDecision(recorded, deRecorded)
+            val cleaned = when (decision) {
                 RootCleanupDecision.None -> {
                     if (recorded is XrayStateReadResult.Present) {
                         rootlessOrphanStopper.stop(recorded.state.xrayPid)
                     }
-                    val hadLockdown = (
-                        settingsRepository.useRootService.first() &&
-                            settingsRepository.blockConnectionsWithoutVpn.first()
-                        ) ||
-                        mirrorSnapshot?.requiresDirectBootAction == true
-                    if (hadLockdown || rootShell.isOpen()) {
+                    if (deRecorded is XrayStateReadResult.Present) {
+                        rootlessOrphanStopper.stop(deRecorded.state.xrayPid)
+                    }
+                    val mayHaveLockdown = settingsRepository.useRootService.first() ||
+                        mirrorSnapshot?.useRootService == true ||
+                        deContext.filesDir.resolve(XrayService.ROOT_FAIL_CLOSED_MARKER_FILE).isFile
+                    if (mayHaveLockdown || rootShell.isOpen()) {
                         if (rootShell.open(RootShell.NetworkNamespace.INIT)) {
                             RootKillSwitch(rootShell).remove()
-                        } else if (hadLockdown) {
-                            false
                         } else {
-                            true
+                            !mayHaveLockdown
                         }
                     } else {
                         true
@@ -69,6 +71,13 @@ class RecoveryResetManager(
                 // root routing is gone. Keep the app data and require manual recovery.
                 RootCleanupDecision.Unsafe -> false
             }
+            if (cleaned) {
+                directBootMirror.clear()
+                context.filesDir.resolve(XrayService.WAITING_FOR_NETWORK_MARKER_FILE).delete()
+                deContext.filesDir.resolve(XrayService.WAITING_FOR_NETWORK_MARKER_FILE).delete()
+                deContext.filesDir.resolve(XrayService.ROOT_FAIL_CLOSED_MARKER_FILE).delete()
+            }
+            cleaned
         }
     }
 
@@ -78,6 +87,19 @@ class RecoveryResetManager(
 }
 
 internal enum class RootCleanupDecision { None, Required, Unsafe }
+
+internal fun combinedRootCleanupDecision(
+    primary: XrayStateReadResult,
+    secondary: XrayStateReadResult,
+): RootCleanupDecision {
+    val first = rootCleanupDecision(primary)
+    val second = rootCleanupDecision(secondary)
+    return when {
+        first == RootCleanupDecision.Unsafe || second == RootCleanupDecision.Unsafe -> RootCleanupDecision.Unsafe
+        first == RootCleanupDecision.Required || second == RootCleanupDecision.Required -> RootCleanupDecision.Required
+        else -> RootCleanupDecision.None
+    }
+}
 
 internal fun rootCleanupDecision(recorded: XrayStateReadResult): RootCleanupDecision = when (recorded) {
     XrayStateReadResult.Absent -> RootCleanupDecision.None

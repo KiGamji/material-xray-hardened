@@ -151,6 +151,10 @@ internal class AndroidConnectionEnvironment(
         .filterNot { it.isLinkLocalAddress }
         .mapNotNull { it.hostAddress }
 
+    // DirectSocketDnsResolver binds link-local IPv6 DNS servers through their %iface scope id.
+    fun directResolverDnsServers(): List<String> = physicalNetworkDnsAddresses()
+        .mapNotNull { it.hostAddress }
+
     override fun hasIpv6OnlyNetworkDns(): Boolean = physicalNetworkDnsAddresses().let { servers ->
         servers.isNotEmpty() && servers.none { it is Inet4Address }
     }
@@ -365,7 +369,7 @@ class ConnectionManagerFactory(
         ServerAddressResolver(
             platformDns = AndroidPlatformDns(deContext),
             lastKnownFile = deAddressesFile,
-            directDnsServers = env::networkDnsServers,
+            directDnsServers = env::directResolverDnsServers,
         )
     }
     private val rootCertificateBundle by lazy {
@@ -397,6 +401,7 @@ class ConnectionManagerFactory(
             serverAddressResolver = serverAddressResolver,
             log = log,
             bypassCaptivePortal = { settingsRepository.bypassCaptivePortal.first() },
+            discoverAllProfiles = { settingsRepository.useRootService.first() },
         ),
         withLogDrain = withLogDrain,
     )
@@ -477,6 +482,8 @@ class ConnectionManagerFactory(
                 onProgressStarted = stateCoordinator::beginConnectionProgress,
                 onProgressFinished = stateCoordinator::endConnectionProgress,
                 rootDnsProxy = rootDnsProxy,
+                hasIpv6OnlyNetworkDns = environment::hasIpv6OnlyNetworkDns,
+                otherVpnNetId = { environment.otherVpnDns()?.netId ?: 0 },
             ),
             apiClientFactory = XrayConnectionApiClientFactory(AndroidLocalSockets(), LogcatAppLogger()),
             xrayRoutingUpdater = XrayCliRoutingUpdater(

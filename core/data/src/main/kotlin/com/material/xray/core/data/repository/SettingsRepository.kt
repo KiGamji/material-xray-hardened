@@ -114,6 +114,9 @@ class SettingsRepository(
     XrayGoMaxProcsSetting {
     private val json = Json { ignoreUnknownKeys = true }
 
+    /** Emits whenever any stored preference changes. */
+    val preferencesChanged: Flow<Unit> = store.data.map { }
+
     companion object {
         val TUN_NAME = stringPreferencesKey("tun_name")
         val DNS_SERVERS = stringPreferencesKey("dns_servers")

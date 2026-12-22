@@ -26,5 +26,7 @@ data class RoutableAppSnapshot(
 interface AppInventorySource {
     suspend fun loadRoutingSnapshot(): RoutableAppSnapshot
 
+    suspend fun loadRoutingSnapshot(discoverAllProfiles: Boolean): RoutableAppSnapshot = loadRoutingSnapshot()
+
     suspend fun captivePortalLoginPackages(): Set<String> = emptySet()
 }

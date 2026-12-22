@@ -5,6 +5,7 @@ import com.material.xray.core.common.connection.ConnectionShutdown
 import com.material.xray.core.common.connection.ConnectionStateCoordinator
 import com.material.xray.core.data.platform.BackupStorage
 import com.material.xray.core.data.platform.LauncherIconSwitcher
+import com.material.xray.core.data.platform.RootRuntimeSync
 import com.material.xray.core.database.AppDatabase
 import com.material.xray.core.database.entity.AppRouteAssignment
 import com.material.xray.core.database.entity.ServerEntity
@@ -48,6 +49,7 @@ class BackupManager(
     private val sections: List<BackupSection>,
     private val serverSelectionCoordinator: ServerSelectionCoordinator,
     private val subscriptionRepository: SubscriptionRepository,
+    private val rootRuntimeSync: RootRuntimeSync,
 ) {
     private val json = Json {
         encodeDefaults = true
@@ -323,6 +325,7 @@ class BackupManager(
             settingsRepository.appUpdateChecksEnabled.first(),
             settingsRepository.appUpdateIntervalSeconds.first(),
         )
+        rootRuntimeSync.syncAfterSettingsRestore()
     }
 
     private suspend fun rollbackAfterFailure(previous: BackupData, original: Throwable) {
@@ -383,10 +386,11 @@ class BackupManager(
         -> true
 
         ConnectionState.Disconnected,
-        is ConnectionState.Error,
         is ConnectionState.InterfaceBusy,
         is ConnectionState.RestartRequired,
         -> false
+
+        is ConnectionState.Error -> failClosedLockdown
     }
 
     private companion object {

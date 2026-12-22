@@ -3,6 +3,7 @@ package com.material.xray.core.runtime
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.material.xray.core.android.platform.deviceProtectedContext
 import com.material.xray.core.connection.routing.RootKillSwitch
 import com.material.xray.core.connection.routing.TproxyManager
 import com.material.xray.core.connection.routing.TunManager
@@ -20,33 +21,41 @@ class CleanupManager(
     private val shell: RootShell,
     private val onStageResult: (String) -> Unit = {},
 ) {
+    private val deContext = context.deviceProtectedContext()
     private val stateFile = appStateFile(context)
+    private val deStateFile = appStateFile(deContext).takeIf { deContext !== context }
     private val tunManager = TunManager(shell)
     private val apiFirewall = XrayApiFirewall(shell)
     private val appUid = context.applicationInfo.uid
     private val configPath = context.filesDir.resolve("config.json").absolutePath
     private val dnsProxyLauncherPath = appXrayBinary(context).dnsProxyLauncherPath
-    private val cleanMarker = File(context.filesDir, CLEAN_MARKER_FILE_NAME)
+    private val cleanMarker = File(deContext.filesDir, CLEAN_MARKER_FILE_NAME)
+    private val legacyCleanMarker = File(context.filesDir, CLEAN_MARKER_FILE_NAME).takeIf { deContext !== context }
 
     fun recordKnownCleanState(): Boolean = runCatching {
+        legacyCleanMarker?.delete()
+        cleanMarker.parentFile?.mkdirs()
         cleanMarker.writeText("")
         true
     }.getOrDefault(false)
 
-    fun consumeKnownCleanState(): Boolean = cleanMarker.exists() && cleanMarker.delete()
+    fun consumeKnownCleanState(): Boolean {
+        legacyCleanMarker?.delete()
+        return cleanMarker.exists() && cleanMarker.delete()
+    }
 
     suspend fun ensureCleanState(
         fallbackTunName: String = "xray0",
         preserveTproxyGuard: Boolean = false,
         preserveKillSwitch: Boolean = false,
-    ): Boolean = cleanUp(stateFile.read(), fallbackTunName, preserveTproxyGuard, preserveKillSwitch)
+    ): Boolean = cleanUp(stateFile.read() ?: deStateFile?.read(), fallbackTunName, preserveTproxyGuard, preserveKillSwitch)
 
     suspend fun ensureKnownStateStopped(
         fallbackTunName: String = "xray0",
         preserveTproxyGuard: Boolean = false,
         preserveKillSwitch: Boolean = false,
     ): Boolean {
-        val state = stateFile.read() ?: return false
+        val state = stateFile.read() ?: deStateFile?.read() ?: return false
         return cleanUp(state, fallbackTunName, preserveTproxyGuard, preserveKillSwitch)
     }
 
@@ -57,7 +66,10 @@ class CleanupManager(
         preserveKillSwitch: Boolean,
     ): Boolean {
         val cleaned = runStages(cleanupStages(state, fallbackTunName, preserveTproxyGuard, preserveKillSwitch))
-        if (cleaned && !preserveTproxyGuard) stateFile.delete()
+        if (cleaned && !preserveTproxyGuard) {
+            stateFile.delete()
+            deStateFile?.delete()
+        }
         return cleaned
     }
 

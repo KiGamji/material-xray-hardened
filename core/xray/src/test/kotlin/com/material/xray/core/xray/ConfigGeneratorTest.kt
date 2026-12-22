@@ -821,5 +821,39 @@ class ConfigGeneratorTest {
         assertTrue("Scoped proxy rule should precede direct fallback for Default+Server app", scopedRuleIndex in 0 until appFallbackIndex)
     }
 
+    @Test
+    fun `applyRuntimeIdentity prepends mxray-dns-in routing rule when override binds DNS rule to data inbound`() {
+        val overrideConfig = """
+            {
+              "inbounds": [{"tag": "socks-in", "protocol": "socks", "port": 10808}],
+              "outbounds": [
+                {"tag": "proxy", "protocol": "vless", "settings": {}},
+                {"tag": "custom-dns", "protocol": "dns"}
+              ],
+              "routing": {
+                "rules": [
+                  {"type": "field", "inboundTag": ["socks-in"], "port": 53, "outboundTag": "custom-dns"},
+                  {"type": "field", "inboundTag": ["socks-in"], "outboundTag": "proxy"}
+                ]
+              }
+            }
+        """.trimIndent()
+        val patched = requireNotNull(
+            generator.applyRuntimeIdentity(
+                configJson = overrideConfig,
+                tunName = "wlan1",
+                inbounds = listOf(
+                    XrayInbound.Tun("wlan1", TUN_INBOUND_TAG, 1500),
+                    XrayInbound.DnsProxy(port = 15353),
+                ),
+            ),
+        )
+        val rules = Json.parseToJsonElement(patched).jsonObject["routing"]!!.jsonObject["rules"]!!.jsonArray
+            .map { it.jsonObject }
+        assertEquals(listOf(XRAY_DNS_PROXY_INBOUND_TAG), rules.first()["inboundTag"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals("custom-dns", rules.first()["outboundTag"]?.jsonPrimitive?.content)
+        assertEquals(listOf(TUN_INBOUND_TAG), rules[1]["inboundTag"]?.jsonArray?.map { it.jsonPrimitive.content })
+    }
+
     private fun JsonObject.sourceAddresses(): List<String> = this["source"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
 }

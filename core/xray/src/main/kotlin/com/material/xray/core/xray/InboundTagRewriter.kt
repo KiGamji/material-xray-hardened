@@ -91,3 +91,36 @@ internal fun rewriteRoutingInboundTags(
     }
     return if (changed) JsonObject(routing + ("rules" to JsonArray(rewritten))) else routing
 }
+
+internal fun ensureDnsProxyRoutingRule(
+    routing: JsonObject?,
+    effectiveInbounds: List<XrayInbound>,
+    outbounds: JsonArray?,
+): JsonObject? {
+    if (effectiveInbounds.none { it is XrayInbound.DnsProxy }) return routing
+    val dnsOutboundTag = outbounds
+        .orEmpty()
+        .mapNotNull { it as? JsonObject }
+        .firstOrNull { (it["protocol"] as? JsonPrimitive)?.contentOrNull?.equals("dns", ignoreCase = true) == true }
+        ?.let { (it["tag"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+        ?: return routing
+    val existingRules = (routing?.get("rules") as? JsonArray).orEmpty()
+    val hasDnsProxyRule = existingRules.any { element ->
+        val rule = element as? JsonObject ?: return@any false
+        when (val inboundTag = rule["inboundTag"]) {
+            is JsonPrimitive -> inboundTag.contentOrNull == XRAY_DNS_PROXY_INBOUND_TAG
+            is JsonArray -> inboundTag.any { (it as? JsonPrimitive)?.contentOrNull == XRAY_DNS_PROXY_INBOUND_TAG }
+            else -> false
+        }
+    }
+    if (hasDnsProxyRule) return routing
+    val dnsProxyRule = JsonObject(
+        mapOf(
+            "type" to JsonPrimitive("field"),
+            "inboundTag" to JsonArray(listOf(JsonPrimitive(XRAY_DNS_PROXY_INBOUND_TAG))),
+            "outboundTag" to JsonPrimitive(dnsOutboundTag),
+        ),
+    )
+    val baseRouting = routing ?: JsonObject(emptyMap())
+    return JsonObject(baseRouting + ("rules" to JsonArray(listOf(dnsProxyRule) + existingRules)))
+}

@@ -78,12 +78,24 @@ class XrayTileService(
 
     override fun onClick() {
         super.onClick()
-        when (connectionStateCoordinator.state.value) {
+        val currentState = connectionStateCoordinator.state.value
+        when (currentState) {
             is ConnectionState.Connected if alwaysOnVpnState.active.value -> Unit
 
             is ConnectionState.Connected,
             is ConnectionState.WaitingForNetwork,
             -> {
+                XrayService.disconnect(this)
+                updateTile(
+                    TileSnapshot(
+                        state = ConnectionState.Disconnecting,
+                        hasSelectedServer = true,
+                        alwaysOnVpn = false,
+                    ),
+                )
+            }
+
+            is ConnectionState.Error if currentState.failClosedLockdown -> {
                 XrayService.disconnect(this)
                 updateTile(
                     TileSnapshot(
@@ -204,9 +216,14 @@ class XrayTileService(
     }
 
     private fun TileSnapshot.tileState(): Int = when {
-        state is ConnectionState.Connected || state is ConnectionState.WaitingForNetwork -> Tile.STATE_ACTIVE
+        state is ConnectionState.Connected ||
+            state is ConnectionState.WaitingForNetwork ||
+            (state is ConnectionState.Error && state.failClosedLockdown) -> Tile.STATE_ACTIVE
+
         !hasSelectedServer -> Tile.STATE_UNAVAILABLE
+
         state.isTransitioning() -> Tile.STATE_UNAVAILABLE
+
         else -> Tile.STATE_INACTIVE
     }
 

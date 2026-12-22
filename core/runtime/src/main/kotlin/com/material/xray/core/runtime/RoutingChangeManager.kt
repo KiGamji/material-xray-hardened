@@ -5,6 +5,7 @@ import com.material.xray.core.common.connection.ConnectionStateCoordinator
 import com.material.xray.core.common.connection.PendingRoutingChange
 import com.material.xray.core.common.connection.RoutingChangeNotifier
 import com.material.xray.core.model.ConnectionState
+import com.material.xray.core.root.RootShell
 import com.material.xray.service.XrayService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,6 +15,7 @@ import org.koin.core.annotation.Singleton
 class RoutingChangeManager(
     private val context: Context,
     private val connectionStateCoordinator: ConnectionStateCoordinator,
+    private val rootShell: RootShell,
 ) : RoutingChangeNotifier {
     private val pendingChanges = PendingRoutingChangeStore()
     val hasPendingChanges: StateFlow<Boolean> = pendingChanges.hasPendingChanges
@@ -27,14 +29,20 @@ class RoutingChangeManager(
     }
 
     override fun requestActiveConnectionUpdate(kind: PendingRoutingChange): Boolean {
-        if (connectionStateCoordinator.state.value !is ConnectionState.Connected) return false
+        val state = connectionStateCoordinator.state.value
+        if (state !is ConnectionState.Connected) {
+            if (shouldSyncInactiveRootLockdown(kind, state, rootShell.isOpen())) {
+                XrayService.syncRootLockdown(context)
+            }
+            return false
+        }
         markPendingChanges(kind)
         maybeReloadActiveConnection()
         return true
     }
 
     fun maybeReloadActiveConnection() {
-        when (connectionStateCoordinator.state.value) {
+        when (val state = connectionStateCoordinator.state.value) {
             is ConnectionState.Connected -> {
                 val change = pendingChanges.take() ?: return
                 when (change) {
@@ -50,7 +58,10 @@ class RoutingChangeManager(
             is ConnectionState.InterfaceBusy,
             is ConnectionState.Error,
             -> {
-                pendingChanges.clear()
+                val change = pendingChanges.take() ?: return
+                if (shouldSyncInactiveRootLockdown(change, state, rootShell.isOpen())) {
+                    XrayService.syncRootLockdown(context)
+                }
             }
 
             else -> Unit
@@ -92,4 +103,15 @@ internal fun combinePendingRoutingChanges(
         PendingRoutingChange.XRAY_CONFIG
 
     else -> PendingRoutingChange.XRAY_CONFIG
+}
+
+internal fun shouldSyncInactiveRootLockdown(
+    change: PendingRoutingChange,
+    state: ConnectionState,
+    rootShellOpen: Boolean,
+): Boolean {
+    if (change == PendingRoutingChange.XRAY_ROUTING) return false
+    return rootShellOpen ||
+        state is ConnectionState.WaitingForNetwork ||
+        (state is ConnectionState.Error && state.failClosedLockdown)
 }

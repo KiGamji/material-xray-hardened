@@ -94,6 +94,7 @@ import com.material.xray.core.network.Ipv6SessionState
 import com.material.xray.core.network.ServerLatencyTester
 import com.material.xray.core.root.RootShell
 import com.material.xray.core.runtime.AlwaysOnVpnState
+import com.material.xray.core.runtime.CleanupManager
 import com.material.xray.core.runtime.ConnectionManagerFactory
 import com.material.xray.core.runtime.DirectBootMirror
 import com.material.xray.core.runtime.DirectBootMirrorUpdater
@@ -124,6 +125,7 @@ import java.io.FileDescriptor
 import java.io.PrintWriter
 import java.text.NumberFormat
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -220,6 +222,7 @@ class XrayService(
 
     private val stateFile get() = appStateFile(runtimeStorageContext())
     private val waitingForNetworkMarker get() = runtimeStorageContext().filesDir.resolve(WAITING_FOR_NETWORK_MARKER_FILE)
+    private val rootFailClosedMarker get() = deviceProtectedContext().filesDir.resolve(ROOT_FAIL_CLOSED_MARKER_FILE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val activeConfig: ServerConfig?
         get() = connectionLifecycle.activeConfig
@@ -237,11 +240,15 @@ class XrayService(
     private var alwaysOnRetryJob: Job? = null
     private var rootSessionRetryJob: Job? = null
     private var rootSessionRetryAttempt = 0
+    private var rootLockdownRetryJob: Job? = null
     private var waitingForNetworkFallbackJob: Job? = null
     private var fullReconfigurationPending = false
 
     @Volatile
     private var rootSessionWanted = false
+
+    @Volatile
+    private var alwaysOnPendingUnlock = false
 
     @Volatile
     private var interactiveConnectInProgress = false
@@ -387,7 +394,9 @@ class XrayService(
                 alwaysOnRetryJob?.cancel()
                 alwaysOnRetryJob = null
                 cancelRootSessionRetry()
+                cancelRootLockdownRetry()
                 setWaitingForNetworkMarker(false)
+                setRootFailClosedMarker(false)
                 if (!directBootRuntimeActive && isUserUnlocked()) {
                     scope.launch(ioDispatcher) { directBootMirrorUpdater.refreshNow() }
                 }
@@ -642,7 +651,7 @@ class XrayService(
                     if (isRunningAlwaysOnVpn()) {
                         connectAlwaysOnVpn()
                     } else {
-                        restoreRunningConnectionStatus(connectIfMissing = true)
+                        restoreRunningConnectionStatus(connectIfMissing = true, restoreWaitingSession = true)
                     }
                 }
             }
@@ -723,14 +732,19 @@ class XrayService(
     private fun launchDisconnectCommand(forceClearLockdown: Boolean = false) {
         alwaysOnRetryJob?.cancel()
         alwaysOnRetryJob = null
+        alwaysOnPendingUnlock = false
         cancelRootSessionRetry()
+        cancelRootLockdownRetry()
         cancelWaitingForNetworkRetry()
         launchConnectionCommand {
             rootSessionWanted = false
+            setRootFailClosedMarker(false)
             val keepPersistentLockdown = !forceClearLockdown && isPersistentRootLockdownConfigured()
             connectionManager.setKeepKillSwitchArmed(keepPersistentLockdown)
             if (keepPersistentLockdown) {
-                connectionManager.applyRootLockdown(bypassLan = currentBypassLan())
+                if (!connectionManager.applyRootLockdown(bypassLan = currentBypassLan())) {
+                    scheduleRootLockdownRetry()
+                }
             }
             connectionLifecycle.updateActiveConfig(null)
             activePhysicalNetwork = null
@@ -741,11 +755,11 @@ class XrayService(
                 fastCleanup = true,
                 preserveKillSwitch = keepPersistentLockdown,
             )
-            if (!keepPersistentLockdown && currentUseRootService()) {
+            if (!keepPersistentLockdown && (currentUseRootService() || rootShell.isOpen())) {
                 connectionManager.removeRootLockdown()
             }
             closeVpnInterface()
-            stopSelf()
+            if (rootLockdownRetryJob?.isActive != true) stopSelf()
         }
     }
 
@@ -790,12 +804,16 @@ class XrayService(
         val state = connectionStateCoordinator.state.value
         val activeSession = state is ConnectionState.Connected ||
             state is ConnectionState.WaitingForNetwork ||
-            (state is ConnectionState.Error && rootSessionWanted)
+            (state is ConnectionState.Error && (rootSessionWanted || state.failClosedLockdown))
         if (activeSession) {
             if (connectionManager.isUsingRootRuntime || rootSessionWanted) {
                 connectionManager.setKeepKillSwitchArmed(true)
                 if (state !is ConnectionState.Connected) {
-                    connectionManager.applyRootLockdown(bypassLan = currentBypassLan())
+                    if (connectionManager.applyRootLockdown(bypassLan = currentBypassLan())) {
+                        cancelRootLockdownRetry()
+                    } else {
+                        scheduleRootLockdownRetry()
+                    }
                 }
             }
             return
@@ -804,14 +822,21 @@ class XrayService(
         connectionManager.setKeepKillSwitchArmed(enforceLockdown)
         if (enforceLockdown) {
             if (!connectionManager.applyRootLockdown(bypassLan = currentBypassLan())) {
-                logBuffer.append(LogSource.APP, "Could not arm persistent root lockdown barrier")
-            } else {
-                logBuffer.append(LogSource.APP, "Persistent root lockdown barrier armed")
+                logBuffer.append(LogSource.APP, "Could not arm persistent root lockdown barrier; retrying")
+                scheduleRootLockdownRetry()
+                return
             }
+            cancelRootLockdownRetry()
+            logBuffer.append(LogSource.APP, "Persistent root lockdown barrier armed")
         } else {
-            connectionManager.removeRootLockdown()
+            cancelRootLockdownRetry()
+            if (currentUseRootService() || rootShell.isOpen()) {
+                connectionManager.removeRootLockdown()
+            }
         }
-        if (state is ConnectionState.Disconnected && activeConfig == null) {
+        if ((state is ConnectionState.Disconnected || state is ConnectionState.Error) && activeConfig == null) {
+            lastNotificationContent = null
+            updateNotification()
             stopSelf()
         }
     }
@@ -830,6 +855,7 @@ class XrayService(
         releaseConnectionCommandWakeLock()
         processRecoveryJob?.cancel()
         rootSessionRetryJob?.cancel()
+        rootLockdownRetryJob?.cancel()
         waitingForNetworkFallbackJob?.cancel()
         stopBalancerSelectionTracker()
         stopProcessWatchdog()
@@ -1108,11 +1134,10 @@ class XrayService(
             if (!canFallbackToVpn) {
                 val message = localizedString(R.string.connection_error_root_access_denied)
                 logBuffer.append(LogSource.APP, "Root runtime temporarily unavailable; failing closed and retrying")
-                connectionStateCoordinator.markError(message, retryable = true)
+                connectionStateCoordinator.markError(message, retryable = true, failClosedLockdown = true)
                 return null
             }
-            rootSessionWanted = false
-            connectionManager.setKeepKillSwitchArmed(false)
+            clearRootSessionForVpnMode()
             settingsRepo.setUseRootService(false)
             rootServiceRequested = false
             logBuffer.append(
@@ -1121,7 +1146,20 @@ class XrayService(
             )
             connectionStateCoordinator.emitEvent(ConnectionEvent.RootUnavailableFallback)
         }
-        return shouldUseRootService(runtimeSettings.useRootService, rootServiceAvailable, forceVpnService)
+        val effectiveUseRoot = shouldUseRootService(runtimeSettings.useRootService, rootServiceAvailable, forceVpnService)
+        if (!effectiveUseRoot) {
+            clearRootSessionForVpnMode()
+        }
+        return effectiveUseRoot
+    }
+
+    private suspend fun clearRootSessionForVpnMode() {
+        rootSessionWanted = false
+        connectionManager.setKeepKillSwitchArmed(false)
+        setRootFailClosedMarker(false)
+        if (rootShell.isOpen()) {
+            connectionManager.removeRootLockdown()
+        }
     }
 
     private suspend fun buildRootlessNetworkPlan(
@@ -1129,16 +1167,22 @@ class XrayService(
         settings: XrayRuntimeSettings,
     ): RootlessVpnNetworkPlan? {
         if (settings.useRootService || !settings.deviceTunnel) return null
-        val useRootlessFakeDns = settings.sniffingMode == SniffingMode.FakeDns &&
-            !ConfigGenerator().usesProfileDns(config, settings.preferProfileDns) &&
-            withContext(ioDispatcher) { appXrayBinary(this@XrayService).readOverrideConfig() } == null
-        val fakeDnsPools = if (useRootlessFakeDns) {
-            buildList {
+        val overrideJson = withContext(ioDispatcher) { appXrayBinary(this@XrayService).readOverrideConfig() }
+        val configGenerator = ConfigGenerator()
+        val fakeDnsPools: List<String> = when {
+            overrideJson != null -> configGenerator.extractOverrideFakeDnsPools(
+                overrideJson,
+                settings.fakeDnsIpv4Pool,
+                settings.fakeDnsIpv6Pool,
+            )?.let { (v4, v6) -> listOfNotNull(v4, v6.takeIf { settings.allowIpv6 }) }.orEmpty()
+
+            settings.sniffingMode == SniffingMode.FakeDns &&
+                !configGenerator.usesProfileDns(config, settings.preferProfileDns) -> buildList {
                 add(settings.fakeDnsIpv4Pool)
                 if (settings.allowIpv6) add(settings.fakeDnsIpv6Pool)
             }
-        } else {
-            emptyList()
+
+            else -> emptyList()
         }
         return planRootlessVpnNetwork(
             allowIpv6 = settings.allowIpv6,
@@ -1166,6 +1210,12 @@ class XrayService(
     }
 
     private suspend fun connectAlwaysOnVpn() {
+        if (directBootRuntimeActive || !isUserUnlocked()) {
+            alwaysOnPendingUnlock = true
+            logBuffer.append(LogSource.APP, "Always-on VPN requested before first unlock; waiting for user storage unlock")
+            return
+        }
+        alwaysOnPendingUnlock = false
         val state = connectionStateCoordinator.state.value
         // A proxy-only session is rootless too, but has no tunnel for Android to keep up.
         val vpnSessionUp = state is ConnectionState.Connected && !connectionManager.isUsingRootRuntime && sessionDeviceTunnel
@@ -1173,9 +1223,10 @@ class XrayService(
 
         stopProcessWatchdog()
         closeVpnInterface()
+        clearRootSessionForVpnMode()
 
         val persistedStateResult = withContext(ioDispatcher) { stateFile.readResult() }
-        val rootModeConfigured = settingsRepo.useRootService.first()
+        val rootModeConfigured = currentUseRootService()
         when {
             state is ConnectionState.Connected -> {
                 if (!connectionManager.prepareSeamlessReconnect()) return
@@ -1184,6 +1235,7 @@ class XrayService(
                         updateState = false,
                         fastCleanup = true,
                         preserveTproxyGuard = connectionManager.hasTransitionGuard,
+                        preserveKillSwitch = false,
                     )
                 ) {
                     return
@@ -1191,10 +1243,13 @@ class XrayService(
             }
 
             mayHaveRootRuntime(rootModeConfigured, persistedStateResult, ::isRootShellAvailable) -> {
-                if (!connectionManager.ensureCleanRootRuntime()) return
+                if (!connectionManager.ensureCleanRootRuntime(preserveKillSwitch = false)) return
             }
 
             else -> withContext(ioDispatcher) { stateFile.delete() }
+        }
+        if (rootModeConfigured || rootShell.isOpen()) {
+            connectionManager.removeRootLockdown()
         }
 
         val config = loadLastServerConfig()
@@ -1223,7 +1278,15 @@ class XrayService(
             connectAlwaysOnVpn()
             return
         }
-        if (connectionStateCoordinator.state.value is ConnectionState.Connected && activeConfig != null) {
+        val currentState = connectionStateCoordinator.state.value
+        val handoffActive = activeConfig != null && (
+            currentState is ConnectionState.Connected ||
+                currentState is ConnectionState.WaitingForNetwork ||
+                (currentState is ConnectionState.Error && currentState.failClosedLockdown)
+            )
+        if (handoffActive) {
+            lastNotificationContent = null
+            updateNotification()
             return
         }
 
@@ -1268,12 +1331,14 @@ class XrayService(
         )
         if (!snapshot.canAutoConnectTunnel) {
             if (lockdownArmed) {
+                cancelRootLockdownRetry()
                 logBuffer.append(LogSource.APP, "Direct Boot root lockdown barrier armed before first unlock")
+                connectionStateCoordinator.markDisconnected()
+                stopSelf()
             } else {
-                logBuffer.append(LogSource.APP, "Could not arm Direct Boot root lockdown barrier yet")
+                logBuffer.append(LogSource.APP, "Could not arm Direct Boot root lockdown barrier yet; retrying")
+                scheduleRootLockdownRetry()
             }
-            connectionStateCoordinator.markDisconnected()
-            stopSelf()
             return
         }
         val config = requireNotNull(snapshot.selectedServer)
@@ -1299,9 +1364,11 @@ class XrayService(
         if (!directBootRuntimeActive || !isUserUnlocked()) return
         val wantedSession = rootSessionWanted ||
             connectionStateCoordinator.state.value is ConnectionState.Connected ||
-            connectionStateCoordinator.state.value is ConnectionState.WaitingForNetwork
+            connectionStateCoordinator.state.value is ConnectionState.WaitingForNetwork ||
+            (connectionStateCoordinator.state.value as? ConnectionState.Error)?.failClosedLockdown == true
         stopProcessWatchdog()
         cancelRootSessionRetry()
+        cancelRootLockdownRetry()
         if (wantedSession) {
             connectionManager.setKeepKillSwitchArmed(true)
             connectionManager.disconnect(
@@ -1323,6 +1390,12 @@ class XrayService(
         connectionManager = connectionManagerFactory.create(withLogDrain = xrayLogStreamer::drainAndReset)
         healthWatchdog = createHealthWatchdog()
 
+        if (alwaysOnPendingUnlock || isRunningAlwaysOnVpn()) {
+            alwaysOnPendingUnlock = false
+            scope.launch(ioDispatcher) { directBootMirrorUpdater.refreshNow() }
+            connectAlwaysOnVpn()
+            return
+        }
         if (!wantedSession) {
             syncPersistentRootLockdown()
             scope.launch(ioDispatcher) { directBootMirrorUpdater.refreshNow() }
@@ -1385,9 +1458,12 @@ class XrayService(
         alwaysOnRetryJob?.cancel()
         alwaysOnRetryJob = null
         cancelRootSessionRetry()
+        setRootFailClosedMarker(false)
         if (rootSessionWanted) {
             connectionManager.setKeepKillSwitchArmed(true)
-            connectionManager.applyRootLockdown(bypassLan = currentBypassLan())
+            if (!connectionManager.applyRootLockdown(bypassLan = currentBypassLan())) {
+                scheduleRootLockdownRetry()
+            }
         }
         connectionManager.clearFailedTransitionGuard()
         closeVpnInterface()
@@ -1399,19 +1475,61 @@ class XrayService(
 
     private suspend fun handleExhaustedOutcome(failure: ConnectionFailure) {
         setWaitingForNetworkMarker(false)
-        if (rootSessionWanted) {
-            connectionManager.setKeepKillSwitchArmed(true)
-            connectionManager.applyRootLockdown(bypassLan = currentBypassLan())
-        }
+        val keepSessionFailClosed = rootSessionWanted && failure.retryable
+        settleFailedRootLockdown(keepSessionFailClosed)
         connectionManager.clearFailedTransitionGuard()
         closeVpnInterface()
+        connectionStateCoordinator.markError(
+            message = failure.message,
+            retryable = failure.retryable,
+            failClosedLockdown = keepSessionFailClosed,
+        )
         if (isRunningAlwaysOnVpn() && failure.retryable) {
             scheduleAlwaysOnRetry()
-        } else if (rootSessionWanted && failure.retryable) {
+        } else if (keepSessionFailClosed) {
             scheduleRootSessionRetry()
         } else {
             showConnectionFailureNotification(failure.message)
         }
+    }
+
+    private suspend fun settleFailedRootLockdown(keepSessionFailClosed: Boolean) {
+        setRootFailClosedMarker(keepSessionFailClosed)
+        if (!keepSessionFailClosed) rootSessionWanted = false
+        val keepLockdown = keepSessionFailClosed || isPersistentRootLockdownConfigured()
+        connectionManager.setKeepKillSwitchArmed(keepLockdown)
+        if (keepLockdown) {
+            if (connectionManager.applyRootLockdown(bypassLan = currentBypassLan())) {
+                cancelRootLockdownRetry()
+            } else {
+                scheduleRootLockdownRetry()
+            }
+        } else {
+            cancelRootLockdownRetry()
+            if (currentUseRootService() || rootShell.isOpen()) {
+                connectionManager.removeRootLockdown()
+            }
+        }
+    }
+
+    private fun scheduleRootLockdownRetry() {
+        if (rootLockdownRetryJob?.isActive == true) return
+        rootLockdownRetryJob = scope.launch {
+            delay(ROOT_LOCKDOWN_RETRY_DELAY_MS)
+            runConnectionCommand {
+                rootLockdownRetryJob = null
+                if (directBootRuntimeActive || !isUserUnlocked()) {
+                    connectDirectBootFromMirror()
+                } else {
+                    syncPersistentRootLockdown()
+                }
+            }
+        }
+    }
+
+    private fun cancelRootLockdownRetry() {
+        rootLockdownRetryJob?.cancel()
+        rootLockdownRetryJob = null
     }
 
     private fun cancelRootSessionRetry() {
@@ -1549,6 +1667,9 @@ class XrayService(
 
         if (connectionManager.applyXrayRoutingChanges(connectedState, runtimeSettings)) {
             connectionStateCoordinator.markConnected(connectedState)
+            if (!directBootRuntimeActive && isUserUnlocked()) {
+                scope.launch(ioDispatcher) { directBootMirrorUpdater.refreshNow() }
+            }
             return true
         }
 
@@ -1589,39 +1710,33 @@ class XrayService(
             return true
         }
 
+        primeDirectBootRestorePolicy()
+        handOffSurvivedDirectBootSession()?.let { return it }
+
         val restoredState = detectRestorableRunningConnection()
         if (restoredState == null) {
             val staleState = withContext(ioDispatcher) { stateFile.read() }
             recoverMissingRuntime(staleState, connectIfMissing)?.let { return it }
-            if (restoreWaitingSession && consumeWaitingForNetworkMarker()) {
-                logBuffer.append(LogSource.APP, "Restoring session that was waiting for network")
+            if (restoreWaitingSession && (consumeWaitingForNetworkMarker() || consumeRootFailClosedMarker())) {
+                logBuffer.append(LogSource.APP, "Restoring interrupted root session")
+                if (currentUseRootService() && currentDeviceTunnel() && !isRunningAlwaysOnVpn()) {
+                    rootSessionWanted = true
+                    connectionManager.setKeepKillSwitchArmed(true)
+                }
                 reconnectMissingRuntime(wasRunning = true)?.let { return it }
             }
-            if (isPersistentRootLockdownConfigured()) {
-                connectionManager.setKeepKillSwitchArmed(true)
-                connectionManager.applyRootLockdown(bypassLan = currentBypassLan())
-            }
+            settleIdleRestoreLockdown()
             logBuffer.append(LogSource.APP, "No restorable running Xray state was found")
             connectionStateCoordinator.markDisconnected()
             updateNotification()
-            stopSelf()
+            if (rootLockdownRetryJob?.isActive != true) stopSelf()
             return true
         }
 
-        val restoredServerId = settingsRepo.lastServerId.first()
-        connectionLifecycle.updateActiveConfig(loadServerConfig(restoredServerId))
+        val (restoredServerId, restoredConfig) = loadRestoredServerConfig()
+        connectionLifecycle.updateActiveConfig(restoredConfig)
         if (activeConfig == null) {
-            logBuffer.append(LogSource.APP, "Stopping restored Xray runtime without selected server config")
-            if (!connectionManager.disconnect(updateState = false, fastCleanup = true)) return false
-            if (restoredServerId >= 0) {
-                settingsRepo.compareAndSetLastServerId(restoredServerId, -1)
-                activeConfigOverrideStore.clear()
-            }
-            showConnectionFailureNotification(localizedString(R.string.connection_error_selected_server_removed))
-            connectionStateCoordinator.markDisconnected()
-            updateNotification()
-            stopSelf()
-            return true
+            return stopRestoredRuntimeWithoutConfig(restoredServerId)
         }
         if (!connectionManager.restoreRootApiClients()) {
             val config = activeConfig
@@ -1639,9 +1754,118 @@ class XrayService(
         }
         connectionStateCoordinator.restoreConnected(restoredState)
         rootSessionWanted = true
+        setRootFailClosedMarker(false)
         connectionManager.setKeepKillSwitchArmed(true)
+        publishRestoredIpv6State()
+        xrayLogStreamer.showRecentHistory()
+        activePhysicalNetwork = currentPhysicalNetworkSnapshot()
+        handleStateSideEffects(restoredState)
+        updateNotification()
+        if (activeConfig != null) {
+            scheduleNetworkRetarget("service state restored", settle = false)
+            scheduleIpv6Recheck()
+        }
+        return true
+    }
+
+    private fun primeDirectBootRestorePolicy() {
+        if (!directBootRuntimeActive && isUserUnlocked()) return
+        val snapshot = directBootMirror.read() ?: return
+        if (snapshot.requiresDirectBootAction) {
+            connectionManager.setKeepKillSwitchArmed(true)
+        }
+        if (snapshot.canAutoConnectTunnel) {
+            rootSessionWanted = true
+        }
+    }
+
+    private suspend fun handOffSurvivedDirectBootSession(): Boolean? {
+        if (directBootRuntimeActive || !isUserUnlocked()) return null
+        val deContext = deviceProtectedContext()
+        if (deContext === this) return null
+        val ceHasState = withContext(ioDispatcher) { appStateFile(this@XrayService).read() != null }
+        if (ceHasState) return null
+        val deHasSession = withContext(ioDispatcher) {
+            appStateFile(deContext).read() != null ||
+                deContext.filesDir.resolve(WAITING_FOR_NETWORK_MARKER_FILE).isFile
+        }
+        if (!deHasSession) return null
+        logBuffer.append(LogSource.APP, "Handing off Direct Boot root session after service restart...")
+        val wantsRoot = currentUseRootService() && currentDeviceTunnel() && !isRunningAlwaysOnVpn()
+        rootSessionWanted = wantsRoot
+        connectionManager.setKeepKillSwitchArmed(wantsRoot || isPersistentRootLockdownConfigured())
+        val deCleaned = withContext(ioDispatcher) {
+            if (!rootShell.open(RootShell.NetworkNamespace.INIT)) return@withContext false
+            val cleaned = CleanupManager(deContext, rootShell).ensureCleanState(
+                preserveKillSwitch = wantsRoot || isPersistentRootLockdownConfigured(),
+            )
+            if (cleaned) deContext.filesDir.resolve(WAITING_FOR_NETWORK_MARKER_FILE).delete()
+            cleaned
+        }
+        if (!deCleaned) {
+            failRuntimeRestore("Could not clean the Direct Boot root runtime after unlock")
+            return false
+        }
+        return reconnectMissingRuntime(wasRunning = true) ?: run {
+            settleIdleRestoreLockdown()
+            connectionStateCoordinator.markDisconnected()
+            updateNotification()
+            stopSelf()
+            true
+        }
+    }
+
+    private suspend fun settleIdleRestoreLockdown() {
+        if (isPersistentRootLockdownConfigured()) {
+            connectionManager.setKeepKillSwitchArmed(true)
+            if (!connectionManager.applyRootLockdown(bypassLan = currentBypassLan())) {
+                scheduleRootLockdownRetry()
+            }
+        } else if (currentUseRootService() || rootShell.isOpen()) {
+            connectionManager.setKeepKillSwitchArmed(false)
+            connectionManager.removeRootLockdown()
+        }
+    }
+
+    private suspend fun loadRestoredServerConfig(): Pair<Long, ServerConfig?> {
+        if (directBootRuntimeActive || !isUserUnlocked()) {
+            return -1L to directBootMirror.read()?.selectedServer
+        }
+        val restoredServerId = settingsRepo.lastServerId.first()
+        return restoredServerId to loadServerConfig(restoredServerId)
+    }
+
+    private suspend fun stopRestoredRuntimeWithoutConfig(restoredServerId: Long): Boolean {
+        logBuffer.append(LogSource.APP, "Stopping restored Xray runtime without selected server config")
+        val keepPersistent = isPersistentRootLockdownConfigured()
+        rootSessionWanted = false
+        setRootFailClosedMarker(false)
+        connectionManager.setKeepKillSwitchArmed(keepPersistent)
+        if (keepPersistent) {
+            connectionManager.applyRootLockdown(bypassLan = currentBypassLan())
+        }
+        if (!connectionManager.disconnect(updateState = false, fastCleanup = true, preserveKillSwitch = keepPersistent)) {
+            return false
+        }
+        if (!directBootRuntimeActive && isUserUnlocked() && restoredServerId >= 0) {
+            settingsRepo.compareAndSetLastServerId(restoredServerId, -1)
+            activeConfigOverrideStore.clear()
+        }
+        showConnectionFailureNotification(localizedString(R.string.connection_error_selected_server_removed))
+        connectionStateCoordinator.markDisconnected()
+        updateNotification()
+        stopSelf()
+        return true
+    }
+
+    private suspend fun publishRestoredIpv6State() {
         val restoredIpv6 = withContext(ioDispatcher) { stateFile.read()?.ipv6Enabled } ?: false
         sessionAllowIpv6 = restoredIpv6
+        if (directBootRuntimeActive || !isUserUnlocked()) {
+            sessionAutoIpv6 = null
+            ipv6Detector.publishSessionState(null)
+            return
+        }
         sessionAutoIpv6 = restoredIpv6.takeIf { settingsRepo.ipv6Mode.first() == Ipv6Mode.Auto }
         sessionIpv6Network = ipv6Detector.networkKey()
         ipv6Detector.publishSessionState(
@@ -1653,15 +1877,6 @@ class XrayService(
                 }
             },
         )
-        xrayLogStreamer.showRecentHistory()
-        activePhysicalNetwork = currentPhysicalNetworkSnapshot()
-        handleStateSideEffects(restoredState)
-        updateNotification()
-        if (activeConfig != null) {
-            scheduleNetworkRetarget("service state restored", settle = false)
-            scheduleIpv6Recheck()
-        }
-        return true
     }
 
     private suspend fun recoverMissingRuntime(staleState: XrayState?, connectIfMissing: Boolean): Boolean? {
@@ -1835,6 +2050,23 @@ class XrayService(
         true
     }
 
+    private suspend fun setRootFailClosedMarker(active: Boolean) = withContext(ioDispatcher) {
+        if (active) {
+            runCatching {
+                rootFailClosedMarker.parentFile?.mkdirs()
+                rootFailClosedMarker.writeText(currentAppInstallTime().toString())
+            }
+        } else {
+            runCatching { rootFailClosedMarker.delete() }
+        }
+    }
+
+    private suspend fun consumeRootFailClosedMarker(): Boolean = withContext(ioDispatcher) {
+        if (!rootFailClosedMarker.isFile) return@withContext false
+        runCatching { rootFailClosedMarker.delete() }
+        true
+    }
+
     private fun startBalancerSelectionTracker() {
         val balancerTag = activeConfig?.primaryBalancerTag()
         if (balancerTag == null) {
@@ -1890,11 +2122,8 @@ class XrayService(
      */
     private fun updatePingTracker() {
         val wanted = notificationSettings.needsPingProbe || connectionStateCoordinator.activePingSubscribers.value > 0
-        if (
-            screenInteractive &&
-            wanted &&
-            connectionStateCoordinator.state.value is ConnectionState.Connected
-        ) {
+        val canProbe = !directBootRuntimeActive && isUserUnlocked() && screenInteractive
+        if (canProbe && wanted && connectionStateCoordinator.state.value is ConnectionState.Connected) {
             startPingTracker()
         } else {
             pausePingTracker()
@@ -1928,30 +2157,37 @@ class XrayService(
 
     /** Balancers use their own observer; ordinary servers repeat the server-list health check. */
     private suspend fun measureActivePing(): Int? {
-        val config = activeConfig ?: return null
-        val balancerTag = config.primaryBalancerTag()
-        if (balancerTag != null) {
-            return connectionManager.readBalancerSelection(balancerTag)?.latencyMs?.toInt()
+        if (directBootRuntimeActive || !isUserUnlocked()) return null
+        return try {
+            val config = activeConfig ?: return null
+            val balancerTag = config.primaryBalancerTag()
+            if (balancerTag != null) {
+                return connectionManager.readBalancerSelection(balancerTag)?.latencyMs?.toInt()
+            }
+            val method = activePingMethod(
+                hasEditedRuntimeConfig = activeConfigOverrideStore.exists(),
+                proxyOutboundCount = config.proxyOutboundCount(),
+            ) ?: return null
+            val probeUrl = settingsRepo.latencyCheckUrl.first()
+            // Only generated configs carry the probe inbound; a raw profile has no `proxy` tag to pin it to.
+            val result = if (config.rawConfigJson.isBlank()) {
+                serverLatencyTester.measureThroughActiveCore(probeUrl)
+            } else {
+                serverLatencyTester.measure(
+                    server = config,
+                    method = method,
+                    probeUrl = probeUrl,
+                    dnsServers = settingsRepo.dnsServers.first(),
+                    domesticDnsServers = settingsRepo.domesticDnsServers.first(),
+                    allowIpv6 = sessionAllowIpv6 ?: false,
+                )
+            }
+            result.latencyMs.takeIf { it >= 0 }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
         }
-        val method = activePingMethod(
-            hasEditedRuntimeConfig = activeConfigOverrideStore.exists(),
-            proxyOutboundCount = config.proxyOutboundCount(),
-        ) ?: return null
-        val probeUrl = settingsRepo.latencyCheckUrl.first()
-        // Only generated configs carry the probe inbound; a raw profile has no `proxy` tag to pin it to.
-        val result = if (config.rawConfigJson.isBlank()) {
-            serverLatencyTester.measureThroughActiveCore(probeUrl)
-        } else {
-            serverLatencyTester.measure(
-                server = config,
-                method = method,
-                probeUrl = probeUrl,
-                dnsServers = settingsRepo.dnsServers.first(),
-                domesticDnsServers = settingsRepo.domesticDnsServers.first(),
-                allowIpv6 = sessionAllowIpv6 ?: false,
-            )
-        }
-        return result.latencyMs.takeIf { it >= 0 }
     }
 
     private fun startProcessWatchdog(state: ConnectionState.Connected) {
@@ -2941,26 +3177,29 @@ class XrayService(
         val message = localizedString(
             if (databaseReadable) R.string.notification_unknown_connection_error else R.string.connection_error_database_unavailable,
         )
+        val keepSessionFailClosed = databaseReadable && rootSessionWanted
         stopProcessWatchdog()
         withContext(NonCancellable) {
             setWaitingForNetworkMarker(false)
-            if (rootSessionWanted) {
-                connectionManager.setKeepKillSwitchArmed(true)
-                runCatching { connectionManager.applyRootLockdown(bypassLan = currentBypassLan()) }
-            }
+            settleFailedRootLockdown(keepSessionFailClosed)
+            val preserveKillSwitch = keepSessionFailClosed || isPersistentRootLockdownConfigured()
             runCatching {
                 connectionManager.disconnect(
                     updateState = false,
                     fastCleanup = true,
-                    preserveKillSwitch = rootSessionWanted,
+                    preserveKillSwitch = preserveKillSwitch,
                 )
             }
         }
         closeVpnInterface()
-        connectionStateCoordinator.markError(message, retryable = databaseReadable)
+        connectionStateCoordinator.markError(
+            message,
+            retryable = databaseReadable,
+            failClosedLockdown = keepSessionFailClosed,
+        )
         if (databaseReadable && isRunningAlwaysOnVpn()) {
             scheduleAlwaysOnRetry()
-        } else if (databaseReadable && rootSessionWanted) {
+        } else if (keepSessionFailClosed) {
             scheduleRootSessionRetry()
         } else {
             showConnectionFailureNotification(message)
@@ -3094,7 +3333,8 @@ class XrayService(
 
             ConnectionState.Disconnected -> return
         }
-        val showDisconnectAction = state !is ConnectionState.Error && !alwaysOnVpnState.active.value
+        val showDisconnectAction = (state !is ConnectionState.Error || state.failClosedLockdown) &&
+            !alwaysOnVpnState.active.value
         val content = NotificationContent(title, text, showDisconnectAction)
         if (content == lastNotificationContent) return
         lastNotificationContent = content
@@ -3444,7 +3684,9 @@ class XrayService(
         private const val PERIODIC_ROOT_ROUTE_VERIFICATION_REASON = "periodic root route verification"
         private val NETWORK_RETARGET_RETRY_DELAYS_MS = listOf(250L, 500L, 1_000L, 2_000L)
         private const val WAITING_FOR_NETWORK_FALLBACK_INTERVAL_MS = 10_000L
-        private const val WAITING_FOR_NETWORK_MARKER_FILE = "waiting_for_network"
+        internal const val WAITING_FOR_NETWORK_MARKER_FILE = "waiting_for_network"
+        internal const val ROOT_FAIL_CLOSED_MARKER_FILE = "root_fail_closed_session"
+        private const val ROOT_LOCKDOWN_RETRY_DELAY_MS = 2_000L
         private const val LOCAL_API_HEALTH_PROBE_INTERVAL_MS = 60_000L
         private const val MEMORY_HEALTH_CHECK_INTERVAL_MS = 10_000L
         private const val LOCAL_HEALTH_SNAPSHOT_INTERVAL_MS = 5 * 60_000L

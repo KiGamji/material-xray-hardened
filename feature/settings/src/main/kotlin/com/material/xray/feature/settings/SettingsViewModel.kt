@@ -262,10 +262,7 @@ class SettingsViewModel(
     fun setBypassLan(enabled: Boolean) = viewModelScope.launch {
         if (enabled == currentSettings().bypassLan) return@launch
         settingsRepo.setBypassLan(enabled)
-        if (connectionState.value is ConnectionState.Disconnected &&
-            currentSettings().useRootService &&
-            currentSettings().blockConnectionsWithoutVpn
-        ) {
+        if (shouldSyncInactiveRootLockdownForPolicy()) {
             XrayService.syncRootLockdown(context)
         } else {
             reloadActiveConnectionIfConnected()
@@ -274,10 +271,7 @@ class SettingsViewModel(
     fun setBypassCaptivePortal(enabled: Boolean) = viewModelScope.launch {
         if (enabled == currentSettings().bypassCaptivePortal) return@launch
         settingsRepo.setBypassCaptivePortal(enabled)
-        if (connectionState.value is ConnectionState.Disconnected &&
-            currentSettings().useRootService &&
-            currentSettings().blockConnectionsWithoutVpn
-        ) {
+        if (shouldSyncInactiveRootLockdownForPolicy()) {
             XrayService.syncRootLockdown(context)
         } else {
             reloadActiveConnectionIfConnected()
@@ -291,10 +285,7 @@ class SettingsViewModel(
     fun setDeviceTunnel(enabled: Boolean) = viewModelScope.launch {
         if (enabled == currentSettings().deviceTunnel) return@launch
         settingsRepo.setDeviceTunnel(enabled)
-        if (connectionState.value is ConnectionState.Disconnected &&
-            currentSettings().useRootService &&
-            currentSettings().blockConnectionsWithoutVpn
-        ) {
+        if (shouldSyncInactiveRootLockdownForTunnelToggle()) {
             XrayService.syncRootLockdown(context)
         } else {
             reloadActiveConnectionIfConnected(includeWaitingForNetwork = !enabled)
@@ -726,9 +717,29 @@ class SettingsViewModel(
 
     private fun reloadActiveConnectionIfConnected(includeWaitingForNetwork: Boolean = false) {
         val state = connectionStateCoordinator.state.value
-        if (state is ConnectionState.Connected || (includeWaitingForNetwork && state is ConnectionState.WaitingForNetwork)) {
+        val shouldReload = state is ConnectionState.Connected ||
+            (includeWaitingForNetwork && state.hasArmedRootLockdown())
+        if (shouldReload) {
             XrayService.reload(context)
         }
+    }
+
+    private fun ConnectionState.hasArmedRootLockdown(): Boolean = this is ConnectionState.WaitingForNetwork ||
+        (this is ConnectionState.Error && failClosedLockdown)
+
+    private fun shouldSyncInactiveRootLockdownForPolicy(): Boolean {
+        val state = connectionState.value
+        val snapshot = currentSettings()
+        if (state is ConnectionState.Connected || !snapshot.useRootService) return false
+        return snapshot.blockConnectionsWithoutVpn || state.hasArmedRootLockdown()
+    }
+
+    private fun shouldSyncInactiveRootLockdownForTunnelToggle(): Boolean {
+        val state = connectionState.value
+        val snapshot = currentSettings()
+        val isIdle = state is ConnectionState.Disconnected ||
+            (state is ConnectionState.Error && !state.failClosedLockdown)
+        return isIdle && snapshot.useRootService && snapshot.blockConnectionsWithoutVpn
     }
 
     private fun checkTproxyCompatibility(forceRefresh: Boolean = false) {
