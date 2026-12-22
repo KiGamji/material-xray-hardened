@@ -1,5 +1,6 @@
 plugins {
     id("materialxray.android.library")
+    kotlin("plugin.serialization")
 }
 
 android {

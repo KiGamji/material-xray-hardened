@@ -25,7 +25,7 @@ Tap **Last updated on…** below **GeoIP URL** or **GeoSite URL** to open that a
 | **Tunnel tethered clients** | Rootful only. Routes Wi-Fi hotspot and USB tethering traffic through Xray. |
 | **Route app traffic through Xray** | Sends Material Xray's own data updates through the active connection. Latency checks always bypass it. |
 | **Connection health watchdog** | Watches the local Xray API, the tunnel and root routing, and recovers the connection when they fail. It sends no external probes. |
-| **Block connections without VPN** | Rootful only. Keeps a kernel firewall barrier armed even when disconnected or booting so non-bypassed apps and system DNS cannot leave directly outside the tunnel. Active root sessions are always fail-closed during crashes, restarts and network switches regardless of this switch. |
+| **Block connections without VPN** | Rootful only. Keeps a kernel firewall barrier armed even when disconnected or booting (including before the first unlock after reboot) so non-bypassed apps and system DNS cannot leave directly outside the tunnel. Active root sessions are always fail-closed during crashes, restarts and network switches regardless of this switch. |
 | **Always-on VPN** | Opens Android's VPN settings, where you manage always-on VPN for Material Xray. Not available with root service. |
 
 If root access is unavailable, **Use root service** shows a **Retry** button: grant access in your root manager, then tap it. Root access is checked when you tap Retry, enable root mode or connect, and a running root connection keeps checking it; if access is lost, the app switches to rootless mode. Rootless mode needs Android's VPN permission.

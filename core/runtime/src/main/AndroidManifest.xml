@@ -15,6 +15,7 @@
 
         <service
             android:name="com.material.xray.service.XrayService"
+            android:directBootAware="true"
             android:foregroundServiceType="specialUse"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE"
@@ -46,11 +47,13 @@
 
         <receiver
             android:name="com.material.xray.service.BootReceiver"
+            android:directBootAware="true"
             android:exported="false">
             <!-- Android starts boot receivers one priority tier at a time, and within a tier
                  largely in package-name order, so at the default priority the tunnel waited
                  behind most installed apps. -->
             <intent-filter android:priority="50">
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>

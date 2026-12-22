@@ -1,11 +1,17 @@
 package com.material.xray
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import com.material.xray.core.android.launcher.LauncherIconManager
 import com.material.xray.core.android.locale.initializeAppLocales
+import com.material.xray.core.android.platform.isUserUnlocked
 import com.material.xray.core.android.telemetry.diagnosticsConsentMirror
 import com.material.xray.core.android.telemetry.initializeSentryTelemetry
 import com.material.xray.core.common.di.ApplicationScope
@@ -22,6 +28,7 @@ import com.material.xray.core.model.Ipv6Mode
 import com.material.xray.core.network.Ipv6Detector
 import com.material.xray.core.runtime.AppUpdateScheduler
 import com.material.xray.core.runtime.ConnectionRuntimeManager
+import com.material.xray.core.runtime.DirectBootMirrorUpdater
 import com.material.xray.core.runtime.GeoDataAsset
 import com.material.xray.core.runtime.GeoDataUpdateScheduler
 import com.material.xray.core.runtime.NetworkServerManager
@@ -31,6 +38,7 @@ import com.material.xray.core.runtime.SubscriptionUpdateScheduler
 import com.material.xray.core.telemetry.TelemetryReporter
 import com.material.xray.core.xraycore.XrayCoreUpdateSettingsStore
 import com.material.xray.feature.xraycore.XrayCoreUpdateScheduler
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
@@ -83,25 +91,70 @@ class MaterialXrayApp : Application() {
     private val networkServerManager: NetworkServerManager by inject()
     private val networkServerRepository: NetworkServerRepository by inject()
     private val connectionRuntimeManager: ConnectionRuntimeManager by inject()
+    private val directBootMirrorUpdater: DirectBootMirrorUpdater by inject()
 
     private val appScope: CoroutineScope by inject(named<ApplicationScope>())
+    private val unlockedWorkStarted = AtomicBoolean(false)
 
     override fun onCreate() {
-        val diagnosticsConsentMirror = diagnosticsConsentMirror(this)
-        // This must precede starting Koin so opted-in users can report failures while the
-        // application graph and eager startup state are being constructed.
-        if (diagnosticsConsentMirror.isEnabled()) initializeSentryTelemetry(this)
-        // Initialize locales before Koin constructs UI data when MainActivity starts, so its
-        // first locale-dependent server summaries use the selected language on API <= 32.
-        initializeAppLocales(this)
+        val unlockedAtCreate = isUserUnlocked()
+        if (unlockedAtCreate) {
+            // This must precede starting Koin so opted-in users can report failures while the
+            // application graph and eager startup state are being constructed.
+            if (diagnosticsConsentMirror(this).isEnabled()) initializeSentryTelemetry(this)
+            // Initialize locales before Koin constructs UI data when MainActivity starts, so its
+            // first locale-dependent server summaries use the selected language on API <= 32.
+            initializeAppLocales(this)
+        }
         super.onCreate()
         startKoin<MaterialXrayApp> {
             androidContext(this@MaterialXrayApp)
         }
+        if (unlockedAtCreate) {
+            startUnlockedApplicationWork(initPreUnlockDeferred = false)
+        } else {
+            registerUnlockObserver()
+        }
+    }
+
+    private fun registerUnlockObserver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != Intent.ACTION_USER_UNLOCKED) return
+                try {
+                    unregisterReceiver(this)
+                } catch (_: IllegalArgumentException) {
+                }
+                startUnlockedApplicationWork(initPreUnlockDeferred = true)
+            }
+        }
+        ContextCompat.registerReceiver(
+            this,
+            receiver,
+            IntentFilter(Intent.ACTION_USER_UNLOCKED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        if (isUserUnlocked()) {
+            try {
+                unregisterReceiver(receiver)
+            } catch (_: IllegalArgumentException) {
+            }
+            startUnlockedApplicationWork(initPreUnlockDeferred = true)
+        }
+    }
+
+    private fun startUnlockedApplicationWork(initPreUnlockDeferred: Boolean) {
+        if (!unlockedWorkStarted.compareAndSet(false, true)) return
+        val consentMirror = diagnosticsConsentMirror(this)
+        if (initPreUnlockDeferred) {
+            if (consentMirror.isEnabled()) initializeSentryTelemetry(this)
+            initializeAppLocales(this)
+        }
         initializeWorkManager()
+        directBootMirrorUpdater.start(appScope)
         appScope.launch(start = CoroutineStart.UNDISPATCHED) {
             settingsRepository.diagnosticsEnabled.distinctUntilChanged().collectLatest { enabled ->
-                diagnosticsConsentMirror.setEnabled(enabled)
+                consentMirror.setEnabled(enabled)
                 telemetryReporter.setEnabled(enabled)
             }
         }

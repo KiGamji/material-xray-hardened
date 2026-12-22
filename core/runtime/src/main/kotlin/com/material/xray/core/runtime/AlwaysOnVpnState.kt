@@ -1,6 +1,7 @@
 package com.material.xray.core.runtime
 
 import android.content.Context
+import com.material.xray.core.android.platform.deviceProtectedSharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -10,7 +11,7 @@ import org.koin.core.annotation.Singleton
 class AlwaysOnVpnState(
     context: Context,
 ) {
-    private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+    private val preferences = deviceProtectedSharedPreferences(context, PREFERENCES_NAME)
     private val _active = MutableStateFlow(preferences.getBoolean(KEY_ACTIVE, false))
     val active: StateFlow<Boolean> = _active.asStateFlow()
 

@@ -36,8 +36,8 @@ class ConnectionRuntimeManager(
     private val vpnTransportProbe: VpnTransportProbe,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
-    private val stateFile = appStateFile(context)
-    private val activeConfigFile = context.filesDir.resolve(ACTIVE_CONFIG_FILE)
+    private val stateFile get() = appStateFile(context)
+    private val activeConfigFile get() = context.filesDir.resolve(ACTIVE_CONFIG_FILE)
     private val stepExecutor = ConnectionStepExecutor(
         elapsedRealtime = SystemClock::elapsedRealtime,
         log = { message -> log.append(LogSource.APP, message) },

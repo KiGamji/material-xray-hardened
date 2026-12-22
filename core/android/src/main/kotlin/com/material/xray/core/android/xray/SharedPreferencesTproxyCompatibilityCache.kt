@@ -1,13 +1,14 @@
 package com.material.xray.core.android.xray
 
 import android.content.Context
+import com.material.xray.core.android.platform.deviceProtectedSharedPreferences
 import com.material.xray.core.xray.TproxyCompatibilityCache
 import org.koin.core.annotation.Singleton
 
 /** [TproxyCompatibilityCache] in a private preferences file. */
 @Singleton(binds = [TproxyCompatibilityCache::class])
 class SharedPreferencesTproxyCompatibilityCache(context: Context) : TproxyCompatibilityCache {
-    private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+    private val preferences by lazy { deviceProtectedSharedPreferences(context, PREFERENCES_NAME) }
 
     override fun read(buildFingerprint: String): String? {
         if (preferences.getString(FINGERPRINT_KEY, null) != buildFingerprint) return null

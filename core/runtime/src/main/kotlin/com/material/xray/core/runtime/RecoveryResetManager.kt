@@ -24,6 +24,7 @@ class RecoveryResetManager(
     private val rootShell: RootShell,
     private val rootlessOrphanStopper: RootlessOrphanStopper,
     private val settingsRepository: SettingsRepository,
+    private val directBootMirror: DirectBootMirror,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     suspend fun prepareForReset(): Boolean {
@@ -36,14 +37,19 @@ class RecoveryResetManager(
         }
 
         return withContext(ioDispatcher) {
+            val mirrorSnapshot = directBootMirror.read()
+            directBootMirror.clear()
             val recorded = appStateFile(context).readResult()
             when (rootCleanupDecision(recorded)) {
                 RootCleanupDecision.None -> {
                     if (recorded is XrayStateReadResult.Present) {
                         rootlessOrphanStopper.stop(recorded.state.xrayPid)
                     }
-                    val hadLockdown = settingsRepository.useRootService.first() &&
-                        settingsRepository.blockConnectionsWithoutVpn.first()
+                    val hadLockdown = (
+                        settingsRepository.useRootService.first() &&
+                            settingsRepository.blockConnectionsWithoutVpn.first()
+                        ) ||
+                        mirrorSnapshot?.requiresDirectBootAction == true
                     if (hadLockdown || rootShell.isOpen()) {
                         if (rootShell.open(RootShell.NetworkNamespace.INIT)) {
                             RootKillSwitch(rootShell).remove()

@@ -6,6 +6,7 @@ import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.PowerManager
 import androidx.core.content.pm.PackageInfoCompat
+import com.material.xray.core.android.platform.isUserUnlocked
 import com.material.xray.core.common.log.LogBuffer
 import com.material.xray.core.common.log.LogSource
 import com.material.xray.core.data.repository.SettingsRepository
@@ -23,10 +24,12 @@ class StartupDiagnosticsLogger(
     private val mutex = Mutex()
 
     suspend fun log() = mutex.withLock {
+        if (!context.isUserUnlocked()) return@withLock
         recordSnapshot()
     }
 
     suspend fun logIfMissing() = mutex.withLock {
+        if (!context.isUserUnlocked()) return@withLock
         if (logBuffer.entries.value.any { it.source == LogSource.APP && it.message == STARTUP_DIAGNOSTICS_HEADER }) {
             return@withLock
         }

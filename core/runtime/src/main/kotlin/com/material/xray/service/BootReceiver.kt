@@ -5,7 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.util.Log
+import com.material.xray.core.android.platform.isUserUnlocked
 import com.material.xray.core.data.repository.SettingsRepository
+import com.material.xray.core.runtime.DirectBootMirror
+import com.material.xray.core.runtime.DirectBootSnapshot
 import com.material.xray.core.runtime.appStateFile
 import com.material.xray.core.xray.XrayStateReadResult
 import kotlinx.coroutines.CoroutineDispatcher
@@ -22,21 +25,31 @@ class BootReceiver(
     KoinComponent {
 
     private val settingsRepo: SettingsRepository by inject()
+    private val directBootMirror: DirectBootMirror by inject()
 
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != Intent.ACTION_BOOT_COMPLETED && intent?.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        val action = intent?.action ?: return
+        if (!isHandledBootAction(action)) return
 
         val pendingResult = goAsync()
         CoroutineScope(ioDispatcher).launch {
             // A detached coroutine has no other handler; an escaped exception here would crash
             // the whole app process in the middle of automatic connection handling.
-            runCatching { autoConnectIfConfigured(context, intent.action) }
+            runCatching { autoConnectIfConfigured(context, action) }
                 .onFailure { error -> Log.e(TAG, "Automatic connection failed", error) }
             pendingResult.finish()
         }
     }
 
-    private suspend fun autoConnectIfConfigured(context: Context, action: String?) {
+    private suspend fun autoConnectIfConfigured(context: Context, action: String) {
+        if (!context.isUserUnlocked()) {
+            if (shouldStartDirectBootService(action, userUnlocked = false, snapshot = directBootMirror.read())) {
+                XrayService.startDirectBoot(context)
+            }
+            return
+        }
+        if (action == Intent.ACTION_LOCKED_BOOT_COMPLETED) return
+
         val autoConnect = settingsRepo.autoConnect.first()
         val useRootService = settingsRepo.useRootService.first()
         val deviceTunnel = settingsRepo.deviceTunnel.first()
@@ -68,6 +81,18 @@ class BootReceiver(
         private const val TAG = "BootReceiver"
     }
 }
+
+internal fun isHandledBootAction(action: String?): Boolean = action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
+    action == Intent.ACTION_BOOT_COMPLETED ||
+    action == Intent.ACTION_MY_PACKAGE_REPLACED
+
+internal fun shouldStartDirectBootService(
+    action: String?,
+    userUnlocked: Boolean,
+    snapshot: DirectBootSnapshot?,
+): Boolean = !userUnlocked &&
+    isHandledBootAction(action) &&
+    snapshot?.requiresDirectBootAction == true
 
 internal fun shouldRecoverAfterPackageReplacement(
     action: String?,

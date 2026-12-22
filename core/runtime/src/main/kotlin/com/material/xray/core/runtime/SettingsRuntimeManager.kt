@@ -40,6 +40,7 @@ class SettingsRuntimeManager(
     private val appUpdateScheduler: AppUpdateScheduler,
     private val stateCoordinator: ConnectionStateCoordinator,
     private val tproxyCompatibilityDetector: TproxyCompatibilityDetector,
+    private val directBootMirrorUpdater: DirectBootMirrorUpdater,
     private val log: LogBuffer,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
@@ -79,6 +80,7 @@ class SettingsRuntimeManager(
     suspend fun setUseRootService(enabled: Boolean): Boolean = rootAccessMutex.withLock {
         if (!enabled) {
             settingsRepository.setUseRootService(false)
+            directBootMirrorUpdater.refreshNow()
             if (stateCoordinator.state.value is ConnectionState.Disconnected) {
                 XrayService.syncRootLockdown(context)
             } else {
@@ -88,6 +90,7 @@ class SettingsRuntimeManager(
         }
         if (!checkRootAvailabilityLocked(reloadConnection = true)) return@withLock false
         settingsRepository.setUseRootService(true)
+        directBootMirrorUpdater.refreshNow()
         if (stateCoordinator.state.value is ConnectionState.Disconnected && settingsRepository.blockConnectionsWithoutVpn.first()) {
             XrayService.syncRootLockdown(context)
         } else {
@@ -98,6 +101,7 @@ class SettingsRuntimeManager(
 
     suspend fun setBlockConnectionsWithoutVpn(enabled: Boolean) {
         settingsRepository.setBlockConnectionsWithoutVpn(enabled)
+        directBootMirrorUpdater.refreshNow()
         if (settingsRepository.useRootService.first()) {
             XrayService.syncRootLockdown(context)
         }
@@ -105,6 +109,7 @@ class SettingsRuntimeManager(
 
     suspend fun setRootConnectionBackend(backend: RootConnectionBackend) {
         settingsRepository.setRootConnectionBackend(backend)
+        directBootMirrorUpdater.refreshNow()
         reloadActiveConnectionIfConnected()
     }
 

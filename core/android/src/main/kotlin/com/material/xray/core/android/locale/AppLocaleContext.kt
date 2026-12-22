@@ -8,6 +8,7 @@ import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.app.LocaleManagerCompat
 import androidx.core.os.ConfigurationCompat
 import androidx.core.os.LocaleListCompat
+import com.material.xray.core.android.platform.isUserUnlocked
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 
@@ -16,6 +17,7 @@ val appLocaleChanges = localeChangeEvents.asSharedFlow()
 
 fun initializeAppLocales(context: Context) {
     if (Build.VERSION.SDK_INT > Build.VERSION_CODES.S_V2) return
+    if (!context.isUserUnlocked()) return
     val storedLocales = LocaleManagerCompat.getApplicationLocales(context)
     if (!storedLocales.isEmpty) {
         AppCompatDelegate.setApplicationLocales(storedLocales)

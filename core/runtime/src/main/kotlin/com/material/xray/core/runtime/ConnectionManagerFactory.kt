@@ -12,6 +12,8 @@ import androidx.annotation.StringRes
 import com.material.xray.core.android.app.AppInventory
 import com.material.xray.core.android.locale.localizedString
 import com.material.xray.core.android.platform.LogcatAppLogger
+import com.material.xray.core.android.platform.deviceProtectedContext
+import com.material.xray.core.android.platform.isUserUnlocked
 import com.material.xray.core.android.xray.AndroidLocalSockets
 import com.material.xray.core.android.xray.AndroidPlatformDns
 import com.material.xray.core.common.connection.ConnectionStateCoordinator
@@ -19,6 +21,7 @@ import com.material.xray.core.common.log.LogBuffer
 import com.material.xray.core.common.log.LogSource
 import com.material.xray.core.connection.ActiveRoutingUpdater
 import com.material.xray.core.connection.AndroidRootCertificateBundle
+import com.material.xray.core.connection.AppRoutingPlan
 import com.material.xray.core.connection.AppRoutingPlanner
 import com.material.xray.core.connection.ConnectionCleanup
 import com.material.xray.core.connection.ConnectionDiagnostics
@@ -29,6 +32,7 @@ import com.material.xray.core.connection.ConnectionManagerDependencies
 import com.material.xray.core.connection.ConnectionRoutingData
 import com.material.xray.core.connection.RootShellConnectionRuntime
 import com.material.xray.core.connection.RootShellDiagnosticCommandRunner
+import com.material.xray.core.connection.RoutingPlanBuilder
 import com.material.xray.core.connection.ServerAddressConnectionResolver
 import com.material.xray.core.connection.StateFileRoutingStateStore
 import com.material.xray.core.connection.TproxyManagerRoutingGateway
@@ -45,16 +49,24 @@ import com.material.xray.core.data.repository.SettingsRepository
 import com.material.xray.core.database.dao.AppBypassDao
 import com.material.xray.core.model.RoutingGeoData
 import com.material.xray.core.model.RoutingRule
+import com.material.xray.core.model.ServerConfig
 import com.material.xray.core.network.loadX509Certificates
 import com.material.xray.core.root.RootShell
 import com.material.xray.core.telemetry.TelemetryReporter
 import com.material.xray.core.ui.R
 import com.material.xray.core.xray.CombinedGeoDataResolution
 import com.material.xray.core.xray.ConfigGenerator
+import com.material.xray.core.xray.GEOIP_FILE_NAME
+import com.material.xray.core.xray.GEOSITE_FILE_NAME
+import com.material.xray.core.xray.GeoDataDefaults
 import com.material.xray.core.xray.GeoDataStatus
 import com.material.xray.core.xray.OtherVpnDns
+import com.material.xray.core.xray.ProviderGeoDataResolution
 import com.material.xray.core.xray.ServerAddressResolver
 import com.material.xray.core.xray.TproxyPortAllocator
+import com.material.xray.core.xray.readGeoDataCodes
+import com.material.xray.core.xray.resolveProviderGeoData
+import com.material.xray.core.xray.resolveRawConfigGeoData
 import java.io.File
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -63,6 +75,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import org.koin.core.annotation.Factory
 
 internal class AndroidConnectionEnvironment(
@@ -224,6 +237,98 @@ internal class GeoDataConnectionRoutingData(
     )
 }
 
+internal class DirectBootConnectionRoutingData(
+    private val deContext: Context,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : ConnectionRoutingData {
+    private val binaryDir: File
+        get() = File(deContext.filesDir, "bin")
+
+    override suspend fun needsRefresh(): Boolean = false
+
+    override suspend fun ensureReady(): GeoDataStatus = withContext(ioDispatcher) {
+        binaryDir.mkdirs()
+        seedBundledGeoData(
+            configuredUrl = GeoDataDefaults.GEOIP_URL,
+            defaultUrl = GeoDataDefaults.GEOIP_URL,
+            targetFile = File(binaryDir, GEOIP_FILE_NAME),
+            sourceFile = File(binaryDir, "geoip-source"),
+        ) { deContext.assets.open(GEOIP_FILE_NAME) }
+        seedBundledGeoData(
+            configuredUrl = GeoDataDefaults.GEOSITE_URL,
+            defaultUrl = GeoDataDefaults.GEOSITE_URL,
+            targetFile = File(binaryDir, GEOSITE_FILE_NAME),
+            sourceFile = File(binaryDir, "geosite-source"),
+        ) { deContext.assets.open(GEOSITE_FILE_NAME) }
+        GeoDataStatus(
+            geoipUrl = GeoDataDefaults.GEOIP_URL,
+            geositeUrl = GeoDataDefaults.GEOSITE_URL,
+            downloaded = false,
+        )
+    }
+
+    override suspend fun resolveGeoData(
+        rules: List<RoutingRule>,
+        rawConfigJson: String?,
+        rawConfigGeoData: RoutingGeoData?,
+        includeRawDns: Boolean,
+    ): CombinedGeoDataResolution = withContext(ioDispatcher) {
+        ensureReady()
+        val geoipCodes = runCatching { readGeoDataCodes(File(binaryDir, GEOIP_FILE_NAME)) }.getOrNull()
+        val geositeCodes = runCatching { readGeoDataCodes(File(binaryDir, GEOSITE_FILE_NAME)) }.getOrNull()
+        val resolvedRules = if (geoipCodes != null && geositeCodes != null) {
+            resolveProviderGeoData(
+                rules = rules,
+                defaultGeoipCodes = geoipCodes,
+                defaultGeositeCodes = geositeCodes,
+                providerCodes = { null },
+            )
+        } else {
+            ProviderGeoDataResolution(rules = rules)
+        }
+        val resolvedRaw = rawConfigJson?.let { raw ->
+            resolveRawConfigGeoData(
+                rawJson = raw,
+                geoData = rawConfigGeoData,
+                defaultGeoipCodes = geoipCodes,
+                defaultGeositeCodes = geositeCodes,
+                providerCodes = { null },
+                includeDns = includeRawDns,
+            )
+        }
+        CombinedGeoDataResolution(rules = resolvedRules, rawConfig = resolvedRaw)
+    }
+}
+
+internal class StaticRoutingPlanBuilder(
+    private val planProvider: () -> AppRoutingPlan,
+) : RoutingPlanBuilder {
+    override suspend fun build(
+        baseRouteTable: Int,
+        includeProxyRoutes: Boolean,
+        includeTunRoutes: Boolean,
+        includeDefaultSelectedRoute: Boolean,
+        defaultProxyServer: ServerConfig?,
+        allowIpv6: Boolean,
+    ): AppRoutingPlan {
+        val snapshotPlan = planProvider()
+        if (!includeTunRoutes) {
+            return snapshotPlan.copy(
+                proxyRoutes = emptyList(),
+                tunRoutes = emptyList(),
+                proxyServerIds = emptyList(),
+            )
+        }
+        val tunRoutes = snapshotPlan.tunRoutes.map { route ->
+            route.copy(routeTable = TunManager.appRouteTable(baseRouteTable, route.index))
+        }
+        return snapshotPlan.copy(
+            proxyRoutes = if (includeProxyRoutes) snapshotPlan.proxyRoutes else emptyList(),
+            tunRoutes = tunRoutes,
+        )
+    }
+}
+
 @Factory
 class ConnectionManagerFactory(
     private val context: Context,
@@ -241,10 +346,25 @@ class ConnectionManagerFactory(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val serverAddressResolver by lazy {
-        val env = AndroidConnectionEnvironment(context)
+        val deContext = context.deviceProtectedContext()
+        val deAddressesFile = File(deContext.noBackupFilesDir, SERVER_ADDRESSES_FILE)
+        if (deContext !== context && context.isUserUnlocked() && !deAddressesFile.exists()) {
+            try {
+                val legacyFile = File(context.noBackupFilesDir, SERVER_ADDRESSES_FILE)
+                if (legacyFile.isFile) {
+                    deAddressesFile.parentFile?.mkdirs()
+                    legacyFile.copyTo(deAddressesFile, overwrite = true)
+                    legacyFile.delete()
+                }
+            } catch (_: java.io.IOException) {
+            } catch (_: SecurityException) {
+            } catch (_: IllegalStateException) {
+            }
+        }
+        val env = AndroidConnectionEnvironment(deContext)
         ServerAddressResolver(
-            platformDns = AndroidPlatformDns(context),
-            lastKnownFile = File(context.noBackupFilesDir, "server_addresses.json"),
+            platformDns = AndroidPlatformDns(deContext),
+            lastKnownFile = deAddressesFile,
             directDnsServers = env::networkDnsServers,
         )
     }
@@ -267,17 +387,49 @@ class ConnectionManagerFactory(
 
     internal fun create(
         withLogDrain: suspend (suspend () -> Unit) -> Unit = { it() },
+    ): ConnectionManager = buildConnectionManager(
+        storageContext = context,
+        routingData = GeoDataConnectionRoutingData(geoDataManager, providerGeoDataManager),
+        routingPlanBuilder = AppRoutingPlanner(
+            appBypassDao = appBypassDao,
+            serverRepository = serverRepository,
+            appInventory = appInventory,
+            serverAddressResolver = serverAddressResolver,
+            log = log,
+            bypassCaptivePortal = { settingsRepository.bypassCaptivePortal.first() },
+        ),
+        withLogDrain = withLogDrain,
+    )
+
+    internal fun createForDirectBoot(
+        snapshotProvider: () -> DirectBootSnapshot,
+        withLogDrain: suspend (suspend () -> Unit) -> Unit = { it() },
     ): ConnectionManager {
-        val environment = AndroidConnectionEnvironment(context)
-        val xrayBinary = XrayBinaryConnectionAdapter(appXrayBinary(context))
-        val runtimeEnvironment = AndroidXrayRuntimeEnvironment(context)
+        val deContext = context.deviceProtectedContext()
+        return buildConnectionManager(
+            storageContext = deContext,
+            routingData = DirectBootConnectionRoutingData(deContext, ioDispatcher),
+            routingPlanBuilder = StaticRoutingPlanBuilder { snapshotProvider().toAppRoutingPlan() },
+            withLogDrain = withLogDrain,
+        )
+    }
+
+    private fun buildConnectionManager(
+        storageContext: Context,
+        routingData: ConnectionRoutingData,
+        routingPlanBuilder: RoutingPlanBuilder,
+        withLogDrain: suspend (suspend () -> Unit) -> Unit,
+    ): ConnectionManager {
+        val environment = AndroidConnectionEnvironment(storageContext)
+        val xrayBinary = XrayBinaryConnectionAdapter(appXrayBinary(storageContext))
+        val runtimeEnvironment = AndroidXrayRuntimeEnvironment(storageContext)
         val tunGateway = TunManagerRoutingGateway(TunManager(shell))
         val tproxyGateway = TproxyManagerRoutingGateway(
             manager = TproxyManager(shell, environment.appUid),
             portAllocator = TproxyPortAllocator(),
             appUid = environment.appUid,
         )
-        val stateStore = StateFileRoutingStateStore(appStateFile(context))
+        val stateStore = StateFileRoutingStateStore(appStateFile(storageContext))
         val rootProcess = XrayProcessSupervisor(
             environment = runtimeEnvironment,
             commandRunner = RootShellCommandRunner(shell),
@@ -287,7 +439,7 @@ class ConnectionManagerFactory(
             withLogDrain = withLogDrain,
         )
         val rootDnsProxy = RootDnsProxySupervisor(
-            context = context,
+            context = storageContext,
             shell = shell,
             xrayBinary = xrayBinary,
             log = log,
@@ -298,24 +450,16 @@ class ConnectionManagerFactory(
             xrayBinary = xrayBinary,
             withLogDrain = withLogDrain,
         )
-        val routingPlanBuilder = AppRoutingPlanner(
-            appBypassDao = appBypassDao,
-            serverRepository = serverRepository,
-            appInventory = appInventory,
-            serverAddressResolver = serverAddressResolver,
-            log = log,
-            bypassCaptivePortal = { settingsRepository.bypassCaptivePortal.first() },
-        )
         val dependencies = ConnectionManagerDependencies(
             environment = environment,
             rootRuntime = RootShellConnectionRuntime(shell),
             xrayBinary = xrayBinary,
-            routingData = GeoDataConnectionRoutingData(geoDataManager, providerGeoDataManager),
+            routingData = routingData,
             serverResolver = ServerAddressConnectionResolver(serverAddressResolver),
             tunGateway = tunGateway,
             tproxyGateway = tproxyGateway,
             cleanup = CleanupManagerConnectionAdapter(
-                CleanupManager(context, shell) { message -> log.append(LogSource.APP, message) },
+                CleanupManager(storageContext, shell) { message -> log.append(LogSource.APP, message) },
             ),
             stateStore = stateStore,
             rootProcess = rootProcess,
@@ -353,5 +497,9 @@ class ConnectionManagerFactory(
             log = log,
             dependencies = dependencies,
         )
+    }
+
+    private companion object {
+        const val SERVER_ADDRESSES_FILE = "server_addresses.json"
     }
 }

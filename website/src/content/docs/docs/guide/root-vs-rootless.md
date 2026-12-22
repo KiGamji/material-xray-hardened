@@ -20,7 +20,7 @@ The first time you connect, the app lists what it still needs before Android ask
 | **Per-app control** | ✅ Proxy or bypass per app. | ✅ Proxy or bypass per app, **plus** a specific server per app. |
 | **Hotspot and tethering** | ⚠️ Tethered clients are not tunneled. | ✅ Can tunnel tethered clients. |
 | **Always-on VPN** | ✅ Supported. | ⚠️ Turning on Android's always-on VPN switches the app to rootless mode. Root mode instead keeps active sessions fail-closed in the kernel and offers **Block connections without VPN** for 24/7 lockdown. |
-| **Auto-connect after reboot** | ✅ Supported. | ✅ Supported. |
+| **Auto-connect after reboot** | ✅ Supported (after first unlock). | ✅ Supported (including Direct Boot before first unlock). |
 | **Switching networks** | ✅ Restarts Xray on the new network. The VPN stays up meanwhile, so apps wait instead of going out directly. | ✅ Retargets routing to the new network, restarting Xray when its DNS changes. |
 | **If Android kills the app** | ⚠️ The proxy stops too. Always-on VPN can restart it. | ✅ The proxy process keeps running on its own. |
 | **Stability** | ✅ Android does the routing: standard and battle-tested. | ⚠️ Rigorously tested, but may have rough edges. |
