@@ -322,7 +322,12 @@ class TunManager internal constructor(
         val updateGuardTable = routeTable + UPDATE_GUARD_ROUTE_TABLE_OFFSET
         val blockTable = routeTable + BLOCK_ROUTE_TABLE_OFFSET
 
-        val guardResult = installRoutingUpdateGuard(updateGuardTable, routedProfileIds, bypassUids)
+        val guardResult = installRoutingUpdateGuard(
+            updateGuardTable,
+            routedProfileIds,
+            bypassUids,
+            appUids + effectiveBlockedUids,
+        )
         if (!guardResult.success) return guardResult
 
         val uidRoutingCommands = defaultUidRoutingRuleCommands(
@@ -388,7 +393,9 @@ class TunManager internal constructor(
                 if (tunnelTetheredClients) {
                     add(TunFirewallRules.tetherTransitionGuardCommand(physicalRoute, TETHER_FORWARD_CHAIN))
                 }
-                add(TunFirewallRules.systemDnsCleanupCommand())
+                if (dnsProxyActive) {
+                    add(TunFirewallRules.systemDnsCleanupCommand())
+                }
                 add(TunFirewallRules.appSourceNatCleanupCommand())
                 add("ip rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
                 add("ip -6 rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
@@ -404,27 +411,25 @@ class TunManager internal constructor(
             add(bypassRoute.removePrefix("ip "))
             add("rule add fwmark $fwmark table $bypassTable prio 10")
             add("route replace default dev $tunName src ${DEFAULT_TUN_ADDRESS_CIDR.address()} table $routeTable")
+            add("route replace unreachable default metric $FALLBACK_UNREACHABLE_METRIC table $routeTable")
             if (effectiveBlockedUids.isNotEmpty()) {
                 add("route replace unreachable default table $blockTable")
             }
             appTunRoutes.forEach { route ->
                 add("route replace default dev $tunName src ${appTunAddressCidr(route.index).address()} table ${route.routeTable}")
+                add("route replace unreachable default metric $FALLBACK_UNREACHABLE_METRIC table ${route.routeTable}")
             }
             addAll(uidRoutingCommands.map { it.removePrefix("ip ") })
         }
-        val ipv6Setup = buildList {
-            add(ipv6TunRouteCommand(tunName, DEFAULT_TUN_IPV6_ADDRESS_CIDR, routeTable, allowIpv6).removePrefix("ip -6 "))
-            if (effectiveBlockedUids.isNotEmpty()) {
-                add("route replace unreachable default table $blockTable")
-            }
-            appTunRoutes.forEach { route ->
-                add(
-                    ipv6TunRouteCommand(tunName, appTunIpv6AddressCidr(route.index), route.routeTable, allowIpv6)
-                        .removePrefix("ip -6 "),
-                )
-            }
-            addAll(ipv6UidRoutingCommands.map { it.removePrefix("ip -6 ") })
-        }
+        val ipv6Setup = buildIpv6RoutingSetup(
+            tunName = tunName,
+            routeTable = routeTable,
+            blockTable = blockTable,
+            hasBlockedUids = effectiveBlockedUids.isNotEmpty(),
+            allowIpv6 = allowIpv6,
+            appTunRoutes = appTunRoutes,
+            ipv6UidRoutingCommands = ipv6UidRoutingCommands,
+        )
         val systemDnsCommand = TunFirewallRules.systemDnsFirewallSetupCommand(
             tunName = tunName,
             fwmark = fwmark,
@@ -488,7 +493,7 @@ class TunManager internal constructor(
             installedLocalAddresses = emptyList()
         }
 
-        val guardRemoval = removeRoutingUpdateGuard(updateGuardTable, routedProfileIds, bypassUids)
+        val guardRemoval = removeRoutingUpdateGuard(updateGuardTable, routedProfileIds, bypassUids, appUids)
         return if (guardRemoval.success) {
             guardRemoval.copy(
                 tetherDynamicLocalAddresses = tetherDynamicLocalAddresses,
@@ -497,6 +502,34 @@ class TunManager internal constructor(
         } else {
             guardRemoval
         }
+    }
+
+    private fun buildIpv6RoutingSetup(
+        tunName: String,
+        routeTable: Int,
+        blockTable: Int,
+        hasBlockedUids: Boolean,
+        allowIpv6: Boolean,
+        appTunRoutes: List<AppTunRoute>,
+        ipv6UidRoutingCommands: List<String>,
+    ): List<String> = buildList {
+        add(ipv6TunRouteCommand(tunName, DEFAULT_TUN_IPV6_ADDRESS_CIDR, routeTable, allowIpv6).removePrefix("ip -6 "))
+        if (allowIpv6) {
+            add("route replace unreachable default metric $FALLBACK_UNREACHABLE_METRIC table $routeTable")
+        }
+        if (hasBlockedUids) {
+            add("route replace unreachable default table $blockTable")
+        }
+        appTunRoutes.forEach { route ->
+            add(
+                ipv6TunRouteCommand(tunName, appTunIpv6AddressCidr(route.index), route.routeTable, allowIpv6)
+                    .removePrefix("ip -6 "),
+            )
+            if (allowIpv6) {
+                add("route replace unreachable default metric $FALLBACK_UNREACHABLE_METRIC table ${route.routeTable}")
+            }
+        }
+        addAll(ipv6UidRoutingCommands.map { it.removePrefix("ip -6 ") })
     }
 
     suspend fun replacePhysicalBypassRoute(
@@ -508,32 +541,116 @@ class TunManager internal constructor(
         return if (result.isSuccess) RoutingResult(success = true) else result.toRoutingError(command)
     }
 
+    suspend fun installTransitionGuard(
+        routeTable: Int,
+        fwmark: Int,
+        appUid: Int,
+        bypassUids: Set<Int>,
+        forcedProxyUids: Set<Int>,
+        routeProfileIds: Set<Int>,
+        physicalInterface: String?,
+        dnsProxyActive: Boolean,
+    ): RoutingResult {
+        val guardTable = routeTable + UPDATE_GUARD_ROUTE_TABLE_OFFSET
+        val routedProfileIds = (routeProfileIds + (bypassUids + forcedProxyUids).map(::profileIdForUid))
+            .filter { it >= 0 }
+            .toSet()
+            .ifEmpty { setOf(0) }
+        val cleanupStaleGuard = listOf(
+            removeManagedRoutingTablesCommand(listOf(guardTable), "ip rule"),
+            removeManagedRoutingTablesCommand(listOf(guardTable), "ip -6 rule"),
+        ).shellAnd()
+        val staleGuardCleanup = executeCommand(cleanupStaleGuard)
+        if (!staleGuardCleanup.isSuccess) return staleGuardCleanup.toRoutingError("stale TUN transition guard cleanup")
+        val guardResult = installRoutingUpdateGuard(guardTable, routedProfileIds, bypassUids, forcedProxyUids)
+        if (!guardResult.success) return guardResult
+        val firewallCommand = buildList {
+            add(
+                TunFirewallRules.systemDnsFirewallSetupCommand(
+                    tunName = null,
+                    fwmark = fwmark,
+                    appUid = appUid,
+                    bypassedRanges = includedUidRanges(bypassUids - appUid),
+                    allowIpv6 = false,
+                    dnsProxyActive = dnsProxyActive,
+                    rejectSystemIpv6Dns = true,
+                ),
+            )
+            if (!physicalInterface.isNullOrBlank()) {
+                add(tetherCleanupCommand(preserveForwardGuard = true))
+                add(
+                    TunFirewallRules.tetherTransitionGuardCommand(
+                        PhysicalRoute(dev = physicalInterface, gateway = null, table = null),
+                        TETHER_FORWARD_CHAIN,
+                    ),
+                )
+            }
+        }.shellAnd()
+        val fwResult = executeCommand(firewallCommand)
+        return if (fwResult.isSuccess) RoutingResult(success = true) else fwResult.toRoutingError("TUN transition guard setup")
+    }
+
+    suspend fun removeTransitionGuard(routeTable: Int): Boolean {
+        val guardTable = routeTable + UPDATE_GUARD_ROUTE_TABLE_OFFSET
+        val flushCommand = listOf(
+            flushRouteTablesCommand(listOf(guardTable), "ip route"),
+            flushRouteTablesCommand(listOf(guardTable), "ip -6 route"),
+        ).shellAnd()
+        val command = buildString {
+            append(removeGuardRulesByPriorityCommand("ip rule"))
+            append(" && ")
+            append(removeGuardRulesByPriorityCommand("ip -6 rule"))
+            append(" && v4_remaining=\$(ip rule show table $guardTable) ")
+            append("&& v6_remaining=\$(ip -6 rule show table $guardTable) ")
+            append("&& remaining=\"\$v4_remaining\n\$v6_remaining\" ")
+            append("&& case \"\$remaining\" in *'$GUARD_FWMARK_PRIORITY:'*|*'$UPDATE_GUARD_PRIORITY:'*) false;; *) true;; esac && ")
+            append(flushCommand)
+        }
+        return executeCommand(command).isSuccess
+    }
+
+    private fun removeGuardRulesByPriorityCommand(ruleCommand: String): String {
+        val ipCommand = if (ruleCommand == "ip -6 rule") "ip -6" else "ip"
+        return "rules=\$($ruleCommand show 2>/dev/null) || exit 1; " +
+            "batch=\$(printf '%s\\n' \"\$rules\" | while IFS= read -r line; do " +
+            "pref=\${line%%:*}; case \"\$pref\" in '$UPDATE_GUARD_PRIORITY'|'$GUARD_FWMARK_PRIORITY') " +
+            "printf 'rule del %s\\n' \"\${line#*:}\";; esac; done); " +
+            "[ -z \"\$batch\" ] || printf '%s\\n' \"\$batch\" | $ipCommand -force -batch - >/dev/null 2>&1"
+    }
+
     fun routingRemovalCommand(
         fwmark: Int,
         routeMark: Int,
         routeTable: Int,
         tunName: String,
         managedAppRouteCount: Int,
+        preserveTransitionGuard: Boolean = false,
     ): String {
         val bypassTable = routeTable + 1
         val updateGuardTable = routeTable + UPDATE_GUARD_ROUTE_TABLE_OFFSET
         val blockTable = routeTable + BLOCK_ROUTE_TABLE_OFFSET
         val appTables = appRouteTables(routeTable, managedAppRouteCount)
-        val routeTables = listOf(bypassTable, routeTable, updateGuardTable, blockTable) + appTables
-        val commands = listOf(
-            tetherCleanupCommand(),
-            TunFirewallRules.systemDnsCleanupCommand(),
-            TunFirewallRules.appSourceNatCleanupCommand(),
-            "ip rule del fwmark $fwmark table main prio 10 2>/dev/null || true",
-            "ip rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true",
-            "ip -6 rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true",
-            "ip rule del fwmark $routeMark table $routeTable prio 20 2>/dev/null || true",
-            removeManagedRoutingTablesCommand(routeTables, "ip rule"),
-            removeManagedRoutingTablesCommand(routeTables, "ip -6 rule"),
-            flushRouteTablesCommand(routeTables, "ip route"),
-            flushRouteTablesCommand(routeTables, "ip -6 route"),
-            managedLinkRemovalCommand(listOf(tunName)),
-        )
+        val routeTables = if (preserveTransitionGuard) {
+            listOf(bypassTable, routeTable, blockTable) + appTables
+        } else {
+            listOf(bypassTable, routeTable, updateGuardTable, blockTable) + appTables
+        }
+        val commands = buildList {
+            add(tetherCleanupCommand(preserveForwardGuard = preserveTransitionGuard))
+            if (!preserveTransitionGuard) {
+                add(TunFirewallRules.systemDnsCleanupCommand())
+            }
+            add(TunFirewallRules.appSourceNatCleanupCommand())
+            add("ip rule del fwmark $fwmark table main prio 10 2>/dev/null || true")
+            add("ip rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
+            add("ip -6 rule del fwmark $fwmark table $bypassTable prio 10 2>/dev/null || true")
+            add("ip rule del fwmark $routeMark table $routeTable prio 20 2>/dev/null || true")
+            add(removeManagedRoutingTablesCommand(routeTables, "ip rule"))
+            add(removeManagedRoutingTablesCommand(routeTables, "ip -6 rule"))
+            add(flushRouteTablesCommand(routeTables, "ip route"))
+            add(flushRouteTablesCommand(routeTables, "ip -6 route"))
+            add(managedLinkRemovalCommand(listOf(tunName)))
+        }
         return "status=0; " +
             commands.joinToString("; ") { command -> "( $command ) || status=1" } +
             "; exit \$status"
@@ -889,50 +1006,16 @@ class TunManager internal constructor(
         }
     }
 
-    private fun tetherCleanupCommand(): String = buildList {
-        for (tool in listOf(IPV4, IPV6)) {
-            val saveTool = tool.substringBefore(' ') + "-save"
-            val cleanup = listOf(
-                "while $tool -t mangle -D PREROUTING -j $TETHER_PREROUTING_CHAIN 2>/dev/null; do :; done",
-                "while $tool -t mangle -D PREROUTING -j $TETHER_PREROUTING_STAGING_CHAIN 2>/dev/null; do :; done",
-                "$tool -t mangle -F $TETHER_PREROUTING_CHAIN 2>/dev/null || true",
-                "$tool -t mangle -X $TETHER_PREROUTING_CHAIN 2>/dev/null || true",
-                "$tool -t mangle -F $TETHER_PREROUTING_STAGING_CHAIN 2>/dev/null || true",
-                "$tool -t mangle -X $TETHER_PREROUTING_STAGING_CHAIN 2>/dev/null || true",
-                "$tool -t mangle -F $TETHER_ADDRTYPE_PROBE_CHAIN 2>/dev/null || true",
-                "$tool -t mangle -X $TETHER_ADDRTYPE_PROBE_CHAIN 2>/dev/null || true",
-                "while $tool -t nat -D PREROUTING -j $TETHER_DNS_CHAIN 2>/dev/null; do :; done",
-                "while $tool -t nat -D PREROUTING -j $TETHER_DNS_STAGING_CHAIN 2>/dev/null; do :; done",
-                "$tool -t nat -F $TETHER_DNS_CHAIN 2>/dev/null || true",
-                "$tool -t nat -X $TETHER_DNS_CHAIN 2>/dev/null || true",
-                "$tool -t nat -F $TETHER_DNS_STAGING_CHAIN 2>/dev/null || true",
-                "$tool -t nat -X $TETHER_DNS_STAGING_CHAIN 2>/dev/null || true",
-                "$tool -t nat -F $TETHER_ADDRTYPE_PROBE_CHAIN 2>/dev/null || true",
-                "$tool -t nat -X $TETHER_ADDRTYPE_PROBE_CHAIN 2>/dev/null || true",
-                "while $tool -t filter -D INPUT -j $TETHER_INPUT_CHAIN 2>/dev/null; do :; done",
-                "$tool -t filter -F $TETHER_INPUT_CHAIN 2>/dev/null || true",
-                "$tool -t filter -X $TETHER_INPUT_CHAIN 2>/dev/null || true",
-                "while $tool -t filter -D INPUT -j $TETHER_FORWARD_CHAIN 2>/dev/null; do :; done",
-                "while $tool -t filter -D FORWARD -j $TETHER_FORWARD_CHAIN 2>/dev/null; do :; done",
-                "$tool -t filter -F $TETHER_FORWARD_CHAIN 2>/dev/null || true",
-                "$tool -t filter -X $TETHER_FORWARD_CHAIN 2>/dev/null || true",
-                FirewallCommands.absentChains(listOf(TETHER_INPUT_CHAIN, TETHER_FORWARD_CHAIN), tables = listOf("filter"), tools = listOf(tool)),
-                "! $tool -t filter -C INPUT -j $TETHER_INPUT_CHAIN 2>/dev/null && " +
-                    "! $tool -t mangle -C PREROUTING -j $TETHER_PREROUTING_CHAIN 2>/dev/null && " +
-                    "! $tool -t mangle -C PREROUTING -j $TETHER_PREROUTING_STAGING_CHAIN 2>/dev/null && " +
-                    "! $tool -t nat -C PREROUTING -j $TETHER_DNS_CHAIN 2>/dev/null && " +
-                    "! $tool -t nat -C PREROUTING -j $TETHER_DNS_STAGING_CHAIN 2>/dev/null && " +
-                    "! $tool -t filter -C INPUT -j $TETHER_FORWARD_CHAIN 2>/dev/null && " +
-                    "! $tool -t filter -C FORWARD -j $TETHER_FORWARD_CHAIN 2>/dev/null",
-            ).joinToString("; ")
-            add(
-                "if rules=\$($saveTool 2>/dev/null); then " +
-                    "case \"\$rules\" in *$TETHER_PREROUTING_CHAIN*|*$TETHER_PREROUTING_STAGING_CHAIN*|" +
-                    "*$TETHER_DNS_CHAIN*|*$TETHER_DNS_STAGING_CHAIN*|*$TETHER_ADDRTYPE_PROBE_CHAIN*|" +
-                    "*$TETHER_FORWARD_CHAIN*|*$TETHER_INPUT_CHAIN*) $cleanup;; esac; else $cleanup; fi",
-            )
-        }
-    }.shellAnd()
+    private fun tetherCleanupCommand(preserveForwardGuard: Boolean = false): String = TunFirewallRules.tetherCleanupCommand(
+        preroutingChain = TETHER_PREROUTING_CHAIN,
+        preroutingStagingChain = TETHER_PREROUTING_STAGING_CHAIN,
+        dnsChain = TETHER_DNS_CHAIN,
+        dnsStagingChain = TETHER_DNS_STAGING_CHAIN,
+        addrtypeProbeChain = TETHER_ADDRTYPE_PROBE_CHAIN,
+        inputChain = TETHER_INPUT_CHAIN,
+        forwardChain = TETHER_FORWARD_CHAIN,
+        preserveForwardGuard = preserveForwardGuard,
+    )
 
     private fun physicalBypassRouteCommand(
         bypassTable: Int,
@@ -969,13 +1052,14 @@ class TunManager internal constructor(
         guardTable: Int,
         profileIds: Set<Int>,
         bypassUids: Set<Int>,
+        forcedProxyUids: Set<Int> = emptySet(),
     ): RoutingResult {
         // Root mode requires both families so a policy update can never leak over IPv6.
         val ipv4 = listOf("route replace unreachable default table $guardTable") +
-            updateGuardRuleCommands(guardTable, profileIds, bypassUids, "ip rule", operation = "add")
+            updateGuardRuleCommands(guardTable, profileIds, bypassUids, forcedProxyUids, "ip rule", operation = "add")
                 .map { it.removePrefix("ip ") }
         val ipv6 = listOf("route replace unreachable default table $guardTable") +
-            updateGuardRuleCommands(guardTable, profileIds, bypassUids, "ip -6 rule", operation = "add")
+            updateGuardRuleCommands(guardTable, profileIds, bypassUids, forcedProxyUids, "ip -6 rule", operation = "add")
                 .map { it.removePrefix("ip -6 ") }
         val command = ipBatchCommand(ipv4, ipv6 = false) + " && " + ipBatchCommand(ipv6, ipv6 = true)
         val result = executeCommand(command)
@@ -986,14 +1070,15 @@ class TunManager internal constructor(
         guardTable: Int,
         profileIds: Set<Int>,
         bypassUids: Set<Int>,
+        forcedProxyUids: Set<Int> = emptySet(),
     ): RoutingResult {
         val flushCommand = listOf(
             flushRouteTablesCommand(listOf(guardTable), "ip route"),
             flushRouteTablesCommand(listOf(guardTable), "ip -6 route"),
         ).shellAnd()
-        val ipv4Deletion = updateGuardRuleCommands(guardTable, profileIds, bypassUids, "ip rule", operation = "del")
+        val ipv4Deletion = updateGuardRuleCommands(guardTable, profileIds, bypassUids, forcedProxyUids, "ip rule", operation = "del")
             .map { it.removePrefix("ip ") }
-        val ipv6Deletion = updateGuardRuleCommands(guardTable, profileIds, bypassUids, "ip -6 rule", operation = "del")
+        val ipv6Deletion = updateGuardRuleCommands(guardTable, profileIds, bypassUids, forcedProxyUids, "ip -6 rule", operation = "del")
             .map { it.removePrefix("ip -6 ") }
         val command = buildString {
             append(ipBatchCommand(ipv4Deletion, ipv6 = false, force = true))
@@ -1002,7 +1087,7 @@ class TunManager internal constructor(
             append(" && v4_remaining=\$(ip rule show table $guardTable) ")
             append("&& v6_remaining=\$(ip -6 rule show table $guardTable) ")
             append("&& remaining=\"\$v4_remaining\n\$v6_remaining\" ")
-            append("&& case \"\$remaining\" in *'$UPDATE_GUARD_PRIORITY:'*) false;; *) true;; esac && ")
+            append("&& case \"\$remaining\" in *'$GUARD_FWMARK_PRIORITY:'*|*'$UPDATE_GUARD_PRIORITY:'*) false;; *) true;; esac && ")
             append(flushCommand)
         }
         val result = executeCommand(command)
@@ -1013,11 +1098,21 @@ class TunManager internal constructor(
         guardTable: Int,
         profileIds: Set<Int>,
         bypassUids: Set<Int>,
+        forcedProxyUids: Set<Int>,
         ruleCommand: String,
         operation: String,
-    ): List<String> = routedUidRanges(bypassUids, profileIds).map { range ->
-        "$ruleCommand $operation iif lo uidrange ${range.first}-${range.last} " +
-            "table $guardTable prio $UPDATE_GUARD_PRIORITY"
+    ): List<String> = buildList {
+        routedUidRanges(bypassUids, profileIds).forEach { range ->
+            add("$ruleCommand $operation iif lo uidrange ${range.first}-${range.last} table $guardTable prio $UPDATE_GUARD_PRIORITY")
+        }
+        val extraSystemUids = (forcedProxyUids - bypassUids).filterNot { uid ->
+            profileIdForUid(uid) in profileIds && uid in appUidRangeForProfile(profileIdForUid(uid))
+        }.toSet()
+        includedUidRanges(extraSystemUids).forEach { range ->
+            add("$ruleCommand $operation iif lo uidrange ${range.first}-${range.last} table $guardTable prio $UPDATE_GUARD_PRIORITY")
+        }
+        add("$ruleCommand $operation fwmark ${TunFirewallRules.SYSTEM_DNS_MARK_HEX}/${TunFirewallRules.SYSTEM_DNS_MARK_MASK_HEX} table $guardTable prio $GUARD_FWMARK_PRIORITY")
+        add("$ruleCommand $operation fwmark $TETHER_MARK_HEX/$TETHER_MARK_HEX table $guardTable prio $GUARD_FWMARK_PRIORITY")
     }
 
     private fun ipBatchCommand(commands: List<String>, ipv6: Boolean, force: Boolean = false): String {
@@ -1073,7 +1168,9 @@ class TunManager internal constructor(
         private const val UPDATE_GUARD_PRIORITY = 9984
         internal const val TETHER_RULE_PRIORITY = 9983
         private const val SYSTEM_DNS_RULE_PRIORITY = 9982
+        private const val GUARD_FWMARK_PRIORITY = 9981
         private const val BLOCK_UID_RULE_PRIORITY = 9980
+        private const val FALLBACK_UNREACHABLE_METRIC = 1_000_000
         private const val TETHER_MARK_HEX = "0x10000000"
         internal const val TETHER_PREROUTING_CHAIN = "MXTP"
         private const val TETHER_PREROUTING_STAGING_CHAIN = "MXTPN"

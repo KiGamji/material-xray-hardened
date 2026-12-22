@@ -59,6 +59,7 @@ class CleanupManager(
                 routeTable = state?.routeTable ?: 100,
                 tunName = state?.tunName ?: fallbackTunName,
                 managedAppRouteCount = state?.appProxyServerIds?.size ?: 0,
+                preserveTransitionGuard = preserveTproxyGuard,
             )
             add(CleanupStage("TUN routing", command))
         }

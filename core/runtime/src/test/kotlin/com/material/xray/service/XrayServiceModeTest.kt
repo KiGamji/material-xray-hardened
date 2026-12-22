@@ -129,6 +129,55 @@ class XrayServiceModeTest {
     }
 
     @Test
+    fun `interrupted root session detection covers active Root TUN and TPROXY runtimes`() {
+        assertTrue(
+            hasInterruptedRootSession(
+                XrayState(
+                    physicalInterface = "wlan0",
+                    rootConnectionBackend = RootConnectionBackend.Tun,
+                    ipRulesApplied = true,
+                ),
+            ),
+        )
+        assertTrue(
+            hasInterruptedRootSession(
+                XrayState(
+                    physicalInterface = "wlan0",
+                    rootConnectionBackend = RootConnectionBackend.Tun,
+                    tunTransitionGuard = true,
+                ),
+            ),
+        )
+        assertTrue(
+            hasInterruptedRootSession(
+                XrayState(
+                    physicalInterface = "wlan0",
+                    rootConnectionBackend = RootConnectionBackend.Tproxy,
+                ),
+            ),
+        )
+        assertFalse(
+            hasInterruptedRootSession(
+                XrayState(
+                    physicalInterface = VPN_SERVICE_INTERFACE_LABEL,
+                    rootConnectionBackend = RootConnectionBackend.Tun,
+                    ipRulesApplied = true,
+                ),
+            ),
+        )
+        assertFalse(
+            hasInterruptedRootSession(
+                XrayState(
+                    physicalInterface = "wlan0",
+                    rootConnectionBackend = RootConnectionBackend.Tun,
+                    ipRulesApplied = false,
+                ),
+            ),
+        )
+        assertFalse(hasInterruptedRootSession(null))
+    }
+
+    @Test
     fun `unreadable state needs root cleanup only when root is available`() = runTest {
         assertTrue(mayHaveRootRuntime(false, XrayStateReadResult.Unreadable, isRootShellAvailable = { true }))
         assertFalse(mayHaveRootRuntime(false, XrayStateReadResult.Unreadable, isRootShellAvailable = { false }))

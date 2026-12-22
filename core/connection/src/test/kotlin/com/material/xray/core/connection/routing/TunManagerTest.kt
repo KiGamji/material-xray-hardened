@@ -631,6 +631,17 @@ class TunManagerTest {
         assertTrue(command.contains("status=0"))
         assertTrue(command.endsWith("exit \$status"))
         assertEquals(0, shProcess(command, syntaxOnly = true).start().waitFor())
+
+        val guardedCleanup = TunManager { successfulCommand() }.routingRemovalCommand(
+            fwmark = 255,
+            routeMark = 100,
+            routeTable = 100,
+            tunName = "wlan1",
+            managedAppRouteCount = 1,
+            preserveTransitionGuard = true,
+        )
+        assertFalse(guardedCleanup.contains("route flush table 102"))
+        assertEquals(0, shProcess(guardedCleanup, syntaxOnly = true).start().waitFor())
     }
 
     @Test

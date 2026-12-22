@@ -298,4 +298,199 @@ class LiveKernelRoutingLeakTest {
             }
         }
     }
+
+    @Test
+    fun `root TUN core crash and seamless restart guard leak zero packets while bypass app keeps working`() = runBlocking {
+        assumeTrue("Live Linux netns root environment unavailable", LiveNetnsEnvironment.isAvailable())
+
+        LiveNetnsEnvironment.create().use { env ->
+            val tunManager = TunManager { cmd -> env.executeInDevice(cmd) }
+            val forcedSystemUid = 1_001
+            val firstDaemonPid = env.startMockTunDaemon("wlan1")
+            try {
+                assertTrue(
+                    tunManager.configureTun(
+                        tunName = "wlan1",
+                        appRouteCount = 1,
+                        allowIpv6 = true,
+                        processId = firstDaemonPid,
+                    ).success,
+                )
+                val physicalRoute = requireNotNull(tunManager.detectPhysicalRoute("wlan1"))
+                assertTrue(
+                    tunManager.applyRouting(
+                        tunName = "wlan1",
+                        fwmark = 255,
+                        routeTable = 100,
+                        bypassTable = 101,
+                        physicalRoute = physicalRoute,
+                        allowIpv6 = true,
+                        bypassUids = setOf(LiveNetnsEnvironment.APP_UID, LiveNetnsEnvironment.BYPASS_APP_UID),
+                        appTunRoutes = listOf(TunManager.AppTunRoute(index = 1, routeTable = 110, uids = setOf(forcedSystemUid))),
+                        managedAppRouteCount = 1,
+                        routeProfileIds = setOf(0, 10),
+                        appUid = LiveNetnsEnvironment.APP_UID,
+                        dnsProxyActive = false,
+                        rejectSystemIpv6Dns = true,
+                    ).success,
+                )
+                env.clearCapturedPackets()
+
+                // 1. Sudden SIGKILL crash of libxray.so destroys wlan1 and flushes every `dev wlan1` route immediately.
+                env.killDaemon(firstDaemonPid, signal = 9)
+                val linkGone = env.executeInDevice("! ip link show wlan1 >/dev/null 2>&1")
+                assertTrue("Expected wlan1 TUN device to be destroyed after core SIGKILL", linkGone.isSuccess)
+
+                // Every proxied UID + Work Profile + SDK Sandbox + forced system UID + netd DNS/DoT MUST fail closed!
+                assertTrue(
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.NORMAL_APP_UID,
+                        protocol = "tcp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "CRASH_APP_V4_TCP",
+                    ) != "ok",
+                )
+                assertTrue(
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.NORMAL_APP_UID,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV6,
+                        dstPort = 443,
+                        tag = "CRASH_APP_V6_UDP",
+                    ) != "ok",
+                )
+                assertTrue(
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.WORK_PROFILE_APP_UID,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "CRASH_WORK_UDP",
+                    ) != "ok",
+                )
+                assertTrue(
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.SDK_SANDBOX_UID,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "CRASH_SANDBOX_UDP",
+                    ) != "ok",
+                )
+                assertTrue(
+                    env.sendPacket(
+                        uid = forcedSystemUid,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "CRASH_FORCED_SYS_UDP",
+                    ) != "ok",
+                )
+                assertTrue(
+                    env.sendPacket(
+                        uid = 0,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV4,
+                        dstPort = 53,
+                        tag = "CRASH_NETD_DNS53",
+                    ) != "ok",
+                )
+                assertTrue(
+                    env.sendPacket(
+                        uid = 0,
+                        protocol = "tcp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV4,
+                        dstPort = 853,
+                        tag = "CRASH_NETD_DOT853",
+                    ) != "ok",
+                )
+                val leakedAfterCrash = env.ispPackets()
+                assertTrue("Expected zero ISP leaks after Root TUN SIGKILL crash, got $leakedAfterCrash", leakedAfterCrash.isEmpty())
+
+                // 2. Seamless restart window: install transition guard and tear down old TUN routing (preserveTransitionGuard = true).
+                val guardResult = tunManager.installTransitionGuard(
+                    routeTable = 100,
+                    fwmark = 255,
+                    appUid = LiveNetnsEnvironment.APP_UID,
+                    bypassUids = setOf(LiveNetnsEnvironment.APP_UID, LiveNetnsEnvironment.BYPASS_APP_UID),
+                    forcedProxyUids = setOf(forcedSystemUid),
+                    routeProfileIds = setOf(0, 10),
+                    physicalInterface = physicalRoute.dev,
+                    dnsProxyActive = false,
+                )
+                assertTrue("installTransitionGuard failed: ${guardResult.error}", guardResult.success)
+                val guardedCleanup = env.executeInDevice(
+                    tunManager.routingRemovalCommand(
+                        fwmark = 255,
+                        routeMark = 100,
+                        routeTable = 100,
+                        tunName = "wlan1",
+                        managedAppRouteCount = 1,
+                        preserveTransitionGuard = true,
+                    ),
+                )
+                assertTrue("Guarded routingRemovalCommand failed: ${guardedCleanup.error} ${guardedCleanup.output}", guardedCleanup.isSuccess)
+
+                // During the restart window (table 100 & 110 flushed!), proxied apps and netd DNS STILL leak zero packets!
+                assertTrue(
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.NORMAL_APP_UID,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "RESTART_GUARD_APP_UDP",
+                    ) != "ok",
+                )
+                assertTrue(
+                    env.sendPacket(
+                        uid = forcedSystemUid,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "RESTART_GUARD_SYS_UDP",
+                    ) != "ok",
+                )
+                assertTrue(
+                    env.sendPacket(
+                        uid = 0,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV4,
+                        dstPort = 53,
+                        tag = "RESTART_GUARD_DNS53",
+                    ) != "ok",
+                )
+                val leakedDuringRestart = env.ispPackets()
+                assertTrue("Expected zero ISP leaks during guarded Root TUN restart, got $leakedDuringRestart", leakedDuringRestart.isEmpty())
+
+                // Meanwhile Direct/Bypass app UID and MaterialXray's own APP_UID (server DNS bootstrap) STILL work!
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.BYPASS_APP_UID,
+                        protocol = "tcp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_WEB_IPV4,
+                        dstPort = 443,
+                        tag = "RESTART_BYPASS_OK",
+                    ),
+                )
+                assertEquals(
+                    "ok",
+                    env.sendPacket(
+                        uid = LiveNetnsEnvironment.APP_UID,
+                        protocol = "udp",
+                        dstIp = LiveNetnsEnvironment.PUBLIC_DNS_IPV4,
+                        dstPort = 53,
+                        tag = "RESTART_BOOTSTRAP_DNS_OK",
+                    ),
+                )
+                assertEquals(
+                    setOf("RESTART_BYPASS_OK", "RESTART_BOOTSTRAP_DNS_OK"),
+                    env.ispPackets().mapNotNull { it.tag.takeIf(String::isNotEmpty) }.toSet(),
+                )
+            } finally {
+                env.killDaemon(firstDaemonPid)
+            }
+        }
+    }
 }

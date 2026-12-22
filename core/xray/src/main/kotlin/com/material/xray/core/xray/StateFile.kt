@@ -123,6 +123,7 @@ data class XrayState(
     val rootConnectionBackend: RootConnectionBackend = RootConnectionBackend.Tun,
     val tproxy: TproxyRuntimeState? = null,
     val transitionGuard: TproxyRuntimeState? = null,
+    val tunTransitionGuard: Boolean = false,
     /** Whether the session carries IPv6, which Auto mode may decide differently next time. */
     val ipv6Enabled: Boolean = false,
     /** PID of the root `dnsproxyd` per-UID proxy supervisor, when active. */

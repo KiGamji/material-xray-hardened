@@ -16,7 +16,7 @@ internal object TunFirewallRules {
     private const val APP_SOURCE_NAT_CHAIN = "MXTSNAT"
 
     fun systemDnsFirewallSetupCommand(
-        tunName: String,
+        tunName: String?,
         fwmark: Int,
         appUid: Int,
         bypassedRanges: List<IntRange>,
@@ -24,11 +24,13 @@ internal object TunFirewallRules {
         dnsProxyActive: Boolean,
         rejectSystemIpv6Dns: Boolean,
     ): String {
-        val tun = shellQuote(tunName)
-        val rpFilterPath = shellQuote("/proc/sys/net/ipv4/conf/$tunName/rp_filter")
+        val tun = tunName?.takeIf { it.isNotBlank() }?.let(::shellQuote)
         return buildList {
-            // Linux evaluates max(conf.all.rp_filter, conf.<dev>.rp_filter), so 2 (loose) overrides a strict all=1.
-            add("{ [ ! -e $rpFilterPath ] || echo 2 > $rpFilterPath; } 2>/dev/null || true")
+            if (tunName != null && tunName.isNotBlank()) {
+                val rpFilterPath = shellQuote("/proc/sys/net/ipv4/conf/$tunName/rp_filter")
+                // Linux evaluates max(conf.all.rp_filter, conf.<dev>.rp_filter), so 2 (loose) overrides a strict all=1.
+                add("{ [ ! -e $rpFilterPath ] || echo 2 > $rpFilterPath; } 2>/dev/null || true")
+            }
             if (!dnsProxyActive) {
                 addAll(systemDnsMangleSetup(IPV4, tun, fwmark, appUid, bypassedRanges))
                 if (allowIpv6) {
@@ -46,7 +48,7 @@ internal object TunFirewallRules {
                     ),
                 )
             }
-        }.shellAnd()
+        }.ifEmpty { listOf("true") }.shellAnd()
     }
 
     fun systemDnsCleanupCommand(): String = buildList {
@@ -82,13 +84,81 @@ internal object TunFirewallRules {
         return buildList {
             for ((tool, upstream) in listOf(IPV4 to ipv4Upstream, IPV6 to ipv6Upstream)) {
                 val reject = if (tool == IPV6) "REJECT --reject-with icmp6-no-route" else "REJECT --reject-with icmp-net-unreachable"
-                add("$tool -t filter -N $tetherForwardChain")
+                add("$tool -t filter -N $tetherForwardChain 2>/dev/null || $tool -t filter -F $tetherForwardChain")
                 add("$tool -t filter -A $tetherForwardChain -i $upstream -j RETURN")
                 add("$tool -t filter -A $tetherForwardChain -j $reject")
-                add("$tool -t filter -I FORWARD 1 -j $tetherForwardChain")
+                add("$tool -t filter -C FORWARD -j $tetherForwardChain 2>/dev/null || $tool -t filter -I FORWARD 1 -j $tetherForwardChain")
             }
         }.shellAnd()
     }
+
+    fun tetherCleanupCommand(
+        preroutingChain: String,
+        preroutingStagingChain: String,
+        dnsChain: String,
+        dnsStagingChain: String,
+        addrtypeProbeChain: String,
+        inputChain: String,
+        forwardChain: String,
+        preserveForwardGuard: Boolean = false,
+    ): String = buildList {
+        for (tool in listOf(IPV4, IPV6)) {
+            val saveTool = tool.substringBefore(' ') + "-save"
+            val forwardCleanup = if (preserveForwardGuard) {
+                emptyList()
+            } else {
+                listOf(
+                    "while $tool -t filter -D INPUT -j $forwardChain 2>/dev/null; do :; done",
+                    "while $tool -t filter -D FORWARD -j $forwardChain 2>/dev/null; do :; done",
+                    "$tool -t filter -F $forwardChain 2>/dev/null || true",
+                    "$tool -t filter -X $forwardChain 2>/dev/null || true",
+                )
+            }
+            val absentFilterChains = if (preserveForwardGuard) listOf(inputChain) else listOf(inputChain, forwardChain)
+            val verifyNoForwardHooks = if (preserveForwardGuard) {
+                ""
+            } else {
+                " && ! $tool -t filter -C INPUT -j $forwardChain 2>/dev/null && " +
+                    "! $tool -t filter -C FORWARD -j $forwardChain 2>/dev/null"
+            }
+            val cleanup = (
+                listOf(
+                    "while $tool -t mangle -D PREROUTING -j $preroutingChain 2>/dev/null; do :; done",
+                    "while $tool -t mangle -D PREROUTING -j $preroutingStagingChain 2>/dev/null; do :; done",
+                    "$tool -t mangle -F $preroutingChain 2>/dev/null || true",
+                    "$tool -t mangle -X $preroutingChain 2>/dev/null || true",
+                    "$tool -t mangle -F $preroutingStagingChain 2>/dev/null || true",
+                    "$tool -t mangle -X $preroutingStagingChain 2>/dev/null || true",
+                    "$tool -t mangle -F $addrtypeProbeChain 2>/dev/null || true",
+                    "$tool -t mangle -X $addrtypeProbeChain 2>/dev/null || true",
+                    "while $tool -t nat -D PREROUTING -j $dnsChain 2>/dev/null; do :; done",
+                    "while $tool -t nat -D PREROUTING -j $dnsStagingChain 2>/dev/null; do :; done",
+                    "$tool -t nat -F $dnsChain 2>/dev/null || true",
+                    "$tool -t nat -X $dnsChain 2>/dev/null || true",
+                    "$tool -t nat -F $dnsStagingChain 2>/dev/null || true",
+                    "$tool -t nat -X $dnsStagingChain 2>/dev/null || true",
+                    "$tool -t nat -F $addrtypeProbeChain 2>/dev/null || true",
+                    "$tool -t nat -X $addrtypeProbeChain 2>/dev/null || true",
+                    "while $tool -t filter -D INPUT -j $inputChain 2>/dev/null; do :; done",
+                    "$tool -t filter -F $inputChain 2>/dev/null || true",
+                    "$tool -t filter -X $inputChain 2>/dev/null || true",
+                ) + forwardCleanup + listOf(
+                    FirewallCommands.absentChains(absentFilterChains, tables = listOf("filter"), tools = listOf(tool)),
+                    "! $tool -t filter -C INPUT -j $inputChain 2>/dev/null && " +
+                        "! $tool -t mangle -C PREROUTING -j $preroutingChain 2>/dev/null && " +
+                        "! $tool -t mangle -C PREROUTING -j $preroutingStagingChain 2>/dev/null && " +
+                        "! $tool -t nat -C PREROUTING -j $dnsChain 2>/dev/null && " +
+                        "! $tool -t nat -C PREROUTING -j $dnsStagingChain 2>/dev/null$verifyNoForwardHooks",
+                )
+                ).joinToString("; ")
+            add(
+                "if rules=\$($saveTool 2>/dev/null); then " +
+                    "case \"\$rules\" in *$preroutingChain*|*$preroutingStagingChain*|" +
+                    "*$dnsChain*|*$dnsStagingChain*|*$addrtypeProbeChain*|" +
+                    "*$forwardChain*|*$inputChain*) $cleanup;; esac; else $cleanup; fi",
+            )
+        }
+    }.shellAnd()
 
     fun ipv6BypassSetupCommand(
         tunName: String,
@@ -178,12 +248,12 @@ internal object TunFirewallRules {
 
     private fun systemDnsMangleSetup(
         tool: String,
-        tunName: String,
+        tunName: String?,
         fwmark: Int,
         appUid: Int,
         bypassedRanges: List<IntRange>,
     ): List<String> = buildList {
-        add("$tool -t mangle -N $SYSTEM_DNS_MANGLE_CHAIN")
+        add("$tool -t mangle -N $SYSTEM_DNS_MANGLE_CHAIN 2>/dev/null || $tool -t mangle -F $SYSTEM_DNS_MANGLE_CHAIN")
         addAll(systemDnsExemptions(tool, "mangle", SYSTEM_DNS_MANGLE_CHAIN, tunName, fwmark, appUid, bypassedRanges))
         for (protocol in listOf("udp", "tcp")) {
             add(
@@ -191,19 +261,19 @@ internal object TunFirewallRules {
                     "-j MARK --set-xmark $SYSTEM_DNS_MARK_HEX/$SYSTEM_DNS_MARK_MASK_HEX",
             )
         }
-        add("$tool -t mangle -I OUTPUT 1 -j $SYSTEM_DNS_MANGLE_CHAIN")
+        add("$tool -t mangle -C OUTPUT -j $SYSTEM_DNS_MANGLE_CHAIN 2>/dev/null || $tool -t mangle -I OUTPUT 1 -j $SYSTEM_DNS_MANGLE_CHAIN")
     }
 
     private fun systemDnsFilterSetup(
         tool: String,
-        tunName: String,
+        tunName: String?,
         fwmark: Int,
         appUid: Int,
         bypassedRanges: List<IntRange>,
         rejectPort53: Boolean,
     ): List<String> = buildList {
         val udpReject = if (tool == IPV6) "REJECT --reject-with icmp6-no-route" else "REJECT --reject-with icmp-port-unreachable"
-        add("$tool -t filter -N $SYSTEM_DNS_FILTER_CHAIN")
+        add("$tool -t filter -N $SYSTEM_DNS_FILTER_CHAIN 2>/dev/null || $tool -t filter -F $SYSTEM_DNS_FILTER_CHAIN")
         addAll(systemDnsExemptions(tool, "filter", SYSTEM_DNS_FILTER_CHAIN, tunName, fwmark, appUid, bypassedRanges))
         add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p tcp --dport 853 -j REJECT --reject-with tcp-reset")
         add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p udp --dport 853 -j $udpReject")
@@ -211,14 +281,14 @@ internal object TunFirewallRules {
             add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
             add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p udp --dport 53 -j $udpReject")
         }
-        add("$tool -t filter -I OUTPUT 1 -j $SYSTEM_DNS_FILTER_CHAIN")
+        add("$tool -t filter -C OUTPUT -j $SYSTEM_DNS_FILTER_CHAIN 2>/dev/null || $tool -t filter -I OUTPUT 1 -j $SYSTEM_DNS_FILTER_CHAIN")
     }
 
     private fun systemDnsExemptions(
         tool: String,
         table: String,
         chain: String,
-        tunName: String,
+        tunName: String?,
         fwmark: Int,
         appUid: Int,
         bypassedRanges: List<IntRange>,
@@ -231,7 +301,9 @@ internal object TunFirewallRules {
             add("$tool -t $table -A $chain -m mark --mark $fwmark -j RETURN")
         }
         add("$tool -t $table -A $chain -o lo -j RETURN")
-        add("$tool -t $table -A $chain -o $tunName -j RETURN")
+        if (tunName != null) {
+            add("$tool -t $table -A $chain -o $tunName -j RETURN")
+        }
         val loopback = if (tool == IPV6) "::1/128" else "127.0.0.0/8"
         add("$tool -t $table -A $chain -d $loopback -j RETURN")
         bypassedRanges.forEach { range ->

@@ -105,6 +105,8 @@ class ConnectionManager(
 
     @Volatile private var transitionGuardInstalled = false
 
+    @Volatile private var tunTransitionGuardTable: Int? = null
+
     @Volatile private var preserveGuardOnFailure = false
 
     @Volatile private var rootRuntimeKnownClean = false
@@ -770,11 +772,9 @@ class ConnectionManager(
     }
 
     private suspend fun writeConnectionStateFile(setup: ConnectionSetup, pid: Int, ipRulesApplied: Boolean) {
-        val transitionGuard = if (transitionGuardInstalled && preserveGuardOnFailure) {
-            stateStore.read()?.let { it.tproxy ?: it.transitionGuard }
-        } else {
-            null
-        }
+        val persistedState = if (transitionGuardInstalled && preserveGuardOnFailure) stateStore.read() else null
+        val transitionGuard = persistedState?.let { it.tproxy ?: it.transitionGuard }
+        val tunTransitionGuard = persistedState?.tunTransitionGuard == true || tunTransitionGuardTable != null
         stateStore.write(
             XrayState(
                 appInstallTime = environment.appInstallTime,
@@ -794,6 +794,7 @@ class ConnectionManager(
                 rootConnectionBackend = setup.rootBackend,
                 tproxy = setup.tproxyPlan?.runtimeState,
                 transitionGuard = transitionGuard,
+                tunTransitionGuard = tunTransitionGuard,
                 ipv6Enabled = setup.runtimeSettings.allowIpv6,
                 dnsProxyPid = setup.dnsProxy?.pid,
                 dnsProxyPort = setup.dnsProxy?.port,
@@ -966,23 +967,31 @@ class ConnectionManager(
 
     private suspend fun finishTransitionGuard(): Boolean {
         if (!transitionGuardInstalled) return true
-        val removed = executeStep(
-            ConnectionStep(
-                "TPROXY transition guard removal",
-                ConnectionProgress.ConfiguringRouting,
-                telemetryStep = ConnectionTelemetryStep.RemoveTproxyGuard,
-                isSuccessful = { it },
-                action = tproxyGateway::removeGuard,
-            ),
-        )
+        val tunGuardTable = tunTransitionGuardTable
+        val removed = if (tunGuardTable != null) {
+            tunGateway.removeTransitionGuard(tunGuardTable)
+        } else {
+            executeStep(
+                ConnectionStep(
+                    "TPROXY transition guard removal",
+                    ConnectionProgress.ConfiguringRouting,
+                    telemetryStep = ConnectionTelemetryStep.RemoveTproxyGuard,
+                    isSuccessful = { it },
+                    action = tproxyGateway::removeGuard,
+                ),
+            )
+        }
         if (!removed) {
             fail(environment.describe(ConnectionError.CleanupFailed))
             return false
         }
         transitionGuardInstalled = false
+        tunTransitionGuardTable = null
         preserveGuardOnFailure = false
         stateStore.read()?.let { state ->
-            if (state.transitionGuard != null) stateStore.write(state.copy(transitionGuard = null))
+            if (state.transitionGuard != null || state.tunTransitionGuard) {
+                stateStore.write(state.copy(transitionGuard = null, tunTransitionGuard = false))
+            }
         }
         return true
     }
@@ -1405,6 +1414,7 @@ class ConnectionManager(
             // later connection attempt would make its failure path preserve a guard that DROPs every
             // app UID, taking the whole device offline instead of just reporting a failed connection.
             transitionGuardInstalled = false
+            tunTransitionGuardTable = null
             preserveGuardOnFailure = false
         }
         if (updateState) {
@@ -1416,37 +1426,67 @@ class ConnectionManager(
 
     suspend fun prepareSeamlessReconnect(): Boolean {
         val state = stateStore.read() ?: return true
-        val tproxyState = state.tproxy ?: state.transitionGuard ?: return true
-        val appRoutingPlan = try {
-            appRoutingPlanner.build(
-                baseRouteTable = state.routeTable,
-                includeProxyRoutes = false,
-                includeTunRoutes = true,
+        val tproxyState = state.tproxy ?: state.transitionGuard
+        if (tproxyState != null) {
+            val appRoutingPlan = readReconnectRoutingPlan(state.routeTable, "TPROXY") ?: return false
+            val plan = TproxyTrafficPlan(
+                runtimeState = tproxyState,
+                groups = tproxyState.groups.mapIndexed { index, group ->
+                    com.material.xray.core.connection.routing.TproxyTrafficGroup(group, emptySet(), isBase = index == 0)
+                },
+                bypassUids = runtimeBypassUids(appRoutingPlan.directUids),
+                blockedUids = appRoutingPlan.blockedUids - environment.appUid,
+                routeProfileIds = appRoutingPlan.routeProfileIds,
             )
-        } catch (error: IllegalArgumentException) {
-            log.append(LogSource.APP, "Could not prepare TPROXY reconnect guard: ${error.message}")
-            return false
-        } catch (error: IllegalStateException) {
-            log.append(LogSource.APP, "Could not prepare TPROXY reconnect guard: ${error.message}")
-            return false
+            val result = tproxyGateway.installGuard(plan)
+            if (!result.success) {
+                log.append(LogSource.APP, "Could not prepare TPROXY reconnect guard: ${result.error ?: "unknown error"}")
+                return false
+            }
+            tunTransitionGuardTable = null
+            transitionGuardInstalled = true
+            preserveGuardOnFailure = true
+            return true
         }
-        val plan = TproxyTrafficPlan(
-            runtimeState = tproxyState,
-            groups = tproxyState.groups.mapIndexed { index, group ->
-                com.material.xray.core.connection.routing.TproxyTrafficGroup(group, emptySet(), isBase = index == 0)
-            },
-            bypassUids = runtimeBypassUids(appRoutingPlan.directUids),
-            blockedUids = appRoutingPlan.blockedUids - environment.appUid,
-            routeProfileIds = appRoutingPlan.routeProfileIds,
-        )
-        val result = tproxyGateway.installGuard(plan)
-        if (!result.success) {
-            log.append(LogSource.APP, "Could not prepare TPROXY reconnect guard: ${result.error ?: "unknown error"}")
-            return false
+        if (state.hasActiveRootTunRouting()) {
+            if (!rootRuntime.open()) return false
+            val appRoutingPlan = readReconnectRoutingPlan(state.routeTable, "TUN") ?: return false
+            val forcedProxyUids = appRoutingPlan.tunRoutes.flatMap { it.uids }.toSet() +
+                (appRoutingPlan.blockedUids - environment.appUid)
+            val result = tunGateway.installTransitionGuard(
+                routeTable = state.routeTable,
+                fwmark = state.fwmark,
+                appUid = environment.appUid,
+                bypassUids = runtimeBypassUids(appRoutingPlan.directUids),
+                forcedProxyUids = forcedProxyUids,
+                routeProfileIds = appRoutingPlan.routeProfileIds,
+                physicalInterface = state.physicalInterface,
+                dnsProxyActive = state.dnsProxyPid != null,
+            )
+            if (!result.success) {
+                log.append(LogSource.APP, "Could not prepare TUN reconnect guard: ${result.error ?: "unknown error"}")
+                return false
+            }
+            stateStore.write(state.copy(tunTransitionGuard = true))
+            tunTransitionGuardTable = state.routeTable
+            transitionGuardInstalled = true
+            preserveGuardOnFailure = true
         }
-        transitionGuardInstalled = true
-        preserveGuardOnFailure = true
         return true
+    }
+
+    private suspend fun readReconnectRoutingPlan(routeTable: Int, label: String): AppRoutingPlan? = try {
+        appRoutingPlanner.build(
+            baseRouteTable = routeTable,
+            includeProxyRoutes = false,
+            includeTunRoutes = true,
+        )
+    } catch (error: IllegalArgumentException) {
+        log.append(LogSource.APP, "Could not prepare $label reconnect guard: ${error.message}")
+        null
+    } catch (error: IllegalStateException) {
+        log.append(LogSource.APP, "Could not prepare $label reconnect guard: ${error.message}")
+        null
     }
 
     val hasTransitionGuard: Boolean
@@ -1479,15 +1519,26 @@ class ConnectionManager(
         if (!transitionGuardInstalled) return
         cleanup.ensureCleanState(preserveTproxyGuard = false)
         transitionGuardInstalled = false
+        tunTransitionGuardTable = null
         preserveGuardOnFailure = false
+    }
+
+    private suspend fun removeActiveTransitionGuard(): Boolean {
+        val tunGuardTable = tunTransitionGuardTable
+        return if (tunGuardTable != null) {
+            tunGateway.removeTransitionGuard(tunGuardTable)
+        } else {
+            tproxyGateway.removeGuard()
+        }
     }
 
     private suspend fun waitForNetwork(serverName: String) {
         log.append(LogSource.APP, "No physical network available; waiting for network to connect to $serverName")
         val cleaned = if (transitionGuardInstalled) releaseStartedRuntime(preserveTproxyGuard = false) else true
-        val guardRemoved = !transitionGuardInstalled || tproxyGateway.removeGuard()
+        val guardRemoved = !transitionGuardInstalled || removeActiveTransitionGuard()
         if (guardRemoved) {
             transitionGuardInstalled = false
+            tunTransitionGuardTable = null
             preserveGuardOnFailure = false
         }
         if (!transitionGuardInstalled && rootRoutingKnownCleanForConnect) {
@@ -1520,11 +1571,12 @@ class ConnectionManager(
                 log.append(LogSource.APP, "ERROR: $finalMessage")
             }
             if (transitionGuardInstalled && !preserveGuardOnFailure) {
-                if (!tproxyGateway.removeGuard()) {
+                if (!removeActiveTransitionGuard()) {
                     finalMessage = environment.describe(ConnectionError.CleanupFailed)
                     log.append(LogSource.APP, "ERROR: $finalMessage")
                 } else {
                     transitionGuardInstalled = false
+                    tunTransitionGuardTable = null
                 }
             }
             runtimeState = XrayRuntimeState.Inactive
@@ -1547,7 +1599,10 @@ class ConnectionManager(
             configWriter.active = null
             if (transitionGuardInstalled && !preserveGuardOnFailure) {
                 try {
-                    if (tproxyGateway.removeGuard()) transitionGuardInstalled = false
+                    if (removeActiveTransitionGuard()) {
+                        transitionGuardInstalled = false
+                        tunTransitionGuardTable = null
+                    }
                 } catch (error: Exception) {
                     cleanupErrors += error
                 }
@@ -1711,6 +1766,12 @@ private sealed interface RootDnsProxySetup {
     data object NotRequested : RootDnsProxySetup
     data object FallbackToOverride : RootDnsProxySetup
     data class Started(val pid: Int, val inactivePolicy: RootDnsProxyPolicy) : RootDnsProxySetup
+}
+
+private fun XrayState.hasActiveRootTunRouting(): Boolean {
+    if (rootConnectionBackend != RootConnectionBackend.Tun) return false
+    if (physicalInterface == VPN_SERVICE_INTERFACE_LABEL) return false
+    return ipRulesApplied || tunTransitionGuard
 }
 
 private fun effectiveRootBackend(

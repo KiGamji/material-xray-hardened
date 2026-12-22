@@ -8,6 +8,7 @@ import com.material.xray.core.common.log.LogBuffer
 import com.material.xray.core.common.log.LogSource
 import com.material.xray.core.connection.ConnectionStep
 import com.material.xray.core.connection.ConnectionStepExecutor
+import com.material.xray.core.connection.VPN_SERVICE_INTERFACE_LABEL
 import com.material.xray.core.data.repository.ServerRepository
 import com.material.xray.core.data.repository.SettingsRepository
 import com.material.xray.core.model.ConnectionProgress
@@ -17,6 +18,7 @@ import com.material.xray.core.ui.R
 import com.material.xray.core.xray.ACTIVE_CONFIG_FILE
 import com.material.xray.core.xray.TunInterfaceDetector
 import com.material.xray.core.xray.VpnTransportProbe
+import com.material.xray.core.xray.XrayState
 import com.material.xray.service.XrayService
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -94,7 +96,7 @@ class ConnectionRuntimeManager(
 
     private suspend fun detectRuntime(): RuntimeDetection? = withContext(ioDispatcher) {
         val persistedState = stateFile.read()
-        if (!settingsRepository.useRootService.first() && persistedState?.transitionGuard == null) return@withContext null
+        if (!settingsRepository.useRootService.first() && !persistedState.hasPersistedGuard()) return@withContext null
         val activeTunName = persistedState
             ?.tunName
             ?.takeIf { it.isNotBlank() }
@@ -103,11 +105,11 @@ class ConnectionRuntimeManager(
 
         // A TPROXY runtime has no network interface to observe, so there is nothing this process can
         // check. Report it as unverified rather than inventing a connection from the record.
-        val tproxyRecorded = persistedState?.transitionGuard != null ||
-            (persistedState?.rootConnectionBackend == RootConnectionBackend.Tproxy && persistedState.tproxy != null)
-        if (tproxyRecorded) return@withContext RuntimeDetection.RecordedRootRuntime
+        if (persistedState.isRecordedTproxyRuntime()) return@withContext RuntimeDetection.RecordedRootRuntime
 
-        if (!TunInterfaceDetector.isInterfaceUp(activeTunName)) return@withContext null
+        if (!TunInterfaceDetector.isInterfaceUp(activeTunName)) {
+            return@withContext if (persistedState.isInterruptedRootTun()) RuntimeDetection.RecordedRootRuntime else null
+        }
         if (activeTunName == AMBIGUOUS_TUN_NAME && vpnTransportProbe.isVpnActive()) {
             return@withContext RuntimeDetection.Observed(ConnectionState.InterfaceBusy(activeTunName))
         }
@@ -137,4 +139,16 @@ class ConnectionRuntimeManager(
     private companion object {
         const val AMBIGUOUS_TUN_NAME = "tun0"
     }
+}
+
+private fun XrayState?.hasPersistedGuard(): Boolean = this != null && (transitionGuard != null || tunTransitionGuard)
+
+private fun XrayState?.isRecordedTproxyRuntime(): Boolean {
+    if (this == null) return false
+    return transitionGuard != null || (rootConnectionBackend == RootConnectionBackend.Tproxy && tproxy != null)
+}
+
+private fun XrayState?.isInterruptedRootTun(): Boolean {
+    if (this == null || physicalInterface == VPN_SERVICE_INTERFACE_LABEL) return false
+    return ipRulesApplied || tunTransitionGuard
 }

@@ -24,7 +24,7 @@ tasks.register<Test>("liveKernelTest") {
     classpath = testSourceSet.runtimeClasspath
     systemProperty("mxray.liveKernel", "true")
     filter {
-        includeTestsMatching("*LiveKernel*")
+        includeTestsMatching("com.material.xray.core.connection.live.*")
     }
     outputs.upToDateWhen { false }
 }

@@ -66,6 +66,7 @@ class LiveDnsProxydTest {
                 """
                 set -e
                 mkdir -p ${shellQuote(workDir)}
+                chmod 755 ${shellQuote(workDir)}
                 printf '%s' '$cSourceB64' | base64 -d > ${shellQuote("$workDir/mxray_dnsproxyd.c")}
                 printf '%s' '$harnessB64' | base64 -d > ${shellQuote("$workDir/harness.c")}
                 printf '%s' '$verifierB64' | base64 -d > ${shellQuote("$workDir/verify.py")}
@@ -189,6 +190,11 @@ class LiveDnsProxydTest {
             t_xray = threading.Thread(target=mock_xray_dns, daemon=True)
             t_netd.start()
             t_xray.start()
+            for _ in range(100):
+                if os.path.exists(real_sock):
+                    break
+                time.sleep(0.01)
+            assert os.path.exists(real_sock), "mock real_netd socket did not bind"
 
             proc = subprocess.Popen([binary, policy_conf, ready_file])
             try:
@@ -290,9 +296,9 @@ class LiveDnsProxydTest {
                 # Verify ZERO leaks reached mock real netd from any proxied UID!
                 assert len(netd_leaks) == 0, f"Unexpected leaks to real netd: {netd_leaks}"
 
-                # 6. Verify explicit Direct/Bypass app UID (10200) and localhost DO splice to real netd as intended!
-                query_as_uid(10200, b"getaddrinfo direct-allowed.example ^ 0 2 1 6 100\x00")
-                assert len(netd_leaks) == 1 and netd_leaks[0][0] == 10200, f"Bypass UID did not reach real netd as peer: {netd_leaks}"
+                # 6. Verify explicit Direct/Bypass app UID (10250) DOES splice to real netd as intended!
+                query_as_uid(10250, b"getaddrinfo direct-allowed.example ^ 0 2 1 6 100\x00")
+                assert len(netd_leaks) == 1 and netd_leaks[0][0] == 10250, f"Bypass UID did not reach real netd as peer: {netd_leaks}"
 
                 print("ALL_DNSPROXYD_CHECKS_PASSED")
             finally:

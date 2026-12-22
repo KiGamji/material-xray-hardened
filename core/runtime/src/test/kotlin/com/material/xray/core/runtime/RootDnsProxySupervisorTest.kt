@@ -27,6 +27,9 @@ class RootDnsProxySupervisorTest {
             ipv6=0
             app_uid=10200
             other_vpn_netid=105
+            bypass_lan=1
+            fakedns=1
+            block_while_inactive=0
             profile=0
             profile=10
             bypass=10050

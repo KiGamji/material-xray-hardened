@@ -1274,21 +1274,26 @@ class XrayService(
     }
 
     private suspend fun recoverMissingRuntime(staleState: XrayState?, connectIfMissing: Boolean): Boolean? {
-        if (
-            staleState?.rootConnectionBackend == RootConnectionBackend.Tproxy ||
-            staleState?.transitionGuard != null
-        ) {
-            logBuffer.append(LogSource.APP, "Cleaning incomplete TPROXY runtime before reconnecting")
+        if (hasInterruptedRootSession(staleState)) {
+            val backendLabel = if (
+                staleState?.rootConnectionBackend == RootConnectionBackend.Tproxy ||
+                staleState?.transitionGuard != null
+            ) {
+                "TPROXY"
+            } else {
+                "TUN"
+            }
+            logBuffer.append(LogSource.APP, "Cleaning incomplete $backendLabel runtime before reconnecting")
             var preserveGuard = false
-            if (staleState.tproxy != null || staleState.transitionGuard != null) {
+            if (staleState.canGuardBeforeCleanup()) {
                 if (!connectionManager.prepareSeamlessReconnect()) {
-                    failRuntimeRestore("Could not take over the recorded TPROXY runtime")
+                    failRuntimeRestore("Could not take over the recorded $backendLabel runtime")
                     return false
                 }
                 preserveGuard = connectionManager.hasTransitionGuard
             }
             if (!connectionManager.ensureCleanRootRuntime(preserveTproxyGuard = preserveGuard)) {
-                failRuntimeRestore("Could not clean the recorded TPROXY runtime")
+                failRuntimeRestore("Could not clean the recorded $backendLabel runtime")
                 return false
             }
             reconnectMissingRuntime(wasRunning = true)?.let { return it }
@@ -3151,6 +3156,19 @@ internal suspend fun mayHaveRootRuntime(
     persistedState is XrayStateReadResult.Present -> persistedState.state.physicalInterface != VPN_SERVICE_INTERFACE_LABEL
     persistedState is XrayStateReadResult.Unreadable -> isRootShellAvailable()
     else -> false
+}
+
+private fun XrayState?.canGuardBeforeCleanup(): Boolean {
+    if (this == null) return false
+    return tproxy != null || transitionGuard != null || ipRulesApplied || tunTransitionGuard
+}
+
+internal fun hasInterruptedRootSession(state: XrayState?): Boolean {
+    if (state == null || state.physicalInterface == VPN_SERVICE_INTERFACE_LABEL) return false
+    return state.rootConnectionBackend == RootConnectionBackend.Tproxy ||
+        state.transitionGuard != null ||
+        state.ipRulesApplied ||
+        state.tunTransitionGuard
 }
 
 internal fun shouldCleanRecordedRootRuntime(state: XrayState?, connectIfMissing: Boolean): Boolean = connectIfMissing && state != null && state.physicalInterface != VPN_SERVICE_INTERFACE_LABEL

@@ -97,6 +97,19 @@ interface TunRoutingGateway {
         bypassTable: Int,
         physicalRoute: TunManager.PhysicalRoute,
     ): TunManager.RoutingResult
+
+    suspend fun installTransitionGuard(
+        routeTable: Int,
+        fwmark: Int,
+        appUid: Int,
+        bypassUids: Set<Int>,
+        forcedProxyUids: Set<Int>,
+        routeProfileIds: Set<Int>,
+        physicalInterface: String?,
+        dnsProxyActive: Boolean,
+    ): TunManager.RoutingResult = TunManager.RoutingResult(success = true)
+
+    suspend fun removeTransitionGuard(routeTable: Int): Boolean = true
 }
 
 class StateFileRoutingStateStore(
@@ -189,6 +202,28 @@ class TunManagerRoutingGateway(
         bypassTable: Int,
         physicalRoute: TunManager.PhysicalRoute,
     ): TunManager.RoutingResult = tunManager.replacePhysicalBypassRoute(bypassTable, physicalRoute)
+
+    override suspend fun installTransitionGuard(
+        routeTable: Int,
+        fwmark: Int,
+        appUid: Int,
+        bypassUids: Set<Int>,
+        forcedProxyUids: Set<Int>,
+        routeProfileIds: Set<Int>,
+        physicalInterface: String?,
+        dnsProxyActive: Boolean,
+    ): TunManager.RoutingResult = tunManager.installTransitionGuard(
+        routeTable = routeTable,
+        fwmark = fwmark,
+        appUid = appUid,
+        bypassUids = bypassUids,
+        forcedProxyUids = forcedProxyUids,
+        routeProfileIds = routeProfileIds,
+        physicalInterface = physicalInterface,
+        dnsProxyActive = dnsProxyActive,
+    )
+
+    override suspend fun removeTransitionGuard(routeTable: Int): Boolean = tunManager.removeTransitionGuard(routeTable)
 }
 
 class ActiveRoutingUpdater(
