@@ -68,6 +68,34 @@ class ProfileRoutingInspectorTest {
     }
 
     @Test
+    fun `surfaces direct and block catch-all rules instead of hiding them as routine proxy selectors`() {
+        val routing = ProfileRoutingInspector.inspect(
+            """
+            {
+              "outbounds": [
+                {"tag":"vless-main","protocol":"vless"},
+                {"tag":"raw-freedom","protocol":"freedom"}
+              ],
+              "routing": {
+                "rules": [
+                  {"type":"field","network":"tcp,udp","outboundTag":"vless-main"},
+                  {"type":"field","network":"tcp,udp","outboundTag":"direct"},
+                  {"type":"field","network":"tcp,udp","outboundTag":"block"},
+                  {"type":"field","network":"tcp,udp","outboundTag":"raw-freedom"}
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+
+        requireNotNull(routing)
+        assertEquals(
+            listOf("direct", "block", "raw-freedom"),
+            routing.rules.mapNotNull { it.target?.tag },
+        )
+    }
+
+    @Test
     fun `returns null when profile has no routing object`() {
         assertNull(ProfileRoutingInspector.inspect("{\"outbounds\": []}"))
     }

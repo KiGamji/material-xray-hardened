@@ -56,8 +56,14 @@ internal class RawConfigTunInjector(
         // The profile's own resolvers are left as written.
         val managedOtherVpnDns = otherVpnDns.takeIf { profileDns == null }
         val effectiveInbounds = inbounds ?: listOf(XrayInbound.Tun(tunName, TUN_INBOUND_TAG, tunMtu))
+        val replacedInboundTags = replacedTrafficInboundTags(
+            original["inbounds"] as? JsonArray,
+            effectiveInbounds,
+        )
         val dnsProxyInbounds = effectiveInbounds.filterIsInstance<XrayInbound.DnsProxy>()
-        val trafficInbounds = effectiveInbounds.filter { it !is XrayInbound.DnsProxy }
+        val trafficInbounds = effectiveInbounds.filter {
+            it.tag != XRAY_LATENCY_PROBE_INBOUND_TAG && it !is XrayInbound.DnsProxy
+        }
         val dataInboundTags = trafficInbounds.map { it.tag }
         val dnsProxyInboundTags = dnsProxyInbounds.map { it.tag }
         val hasTunnelInbound = trafficInbounds.any { it is XrayInbound.Tun || it is XrayInbound.Tproxy }
@@ -79,14 +85,11 @@ internal class RawConfigTunInjector(
         val proxyOutboundTag = requireNotNull(proxyOutbound["tag"]?.jsonPrimitive?.contentOrNull)
         val rawRouting = original["routing"] as? JsonObject
         val rawCatchAllTarget = rawRouting.defaultTcpRouteTarget()
-        val defaultRouteTarget = rawCatchAllTarget
-            ?: XrayRouteTarget.Outbound(proxyOutboundTag)
         val effectiveFallbackOutbound = rawCatchAllTarget.toFallbackOutbound(normalizedOutbounds.all, rawRouting) ?: defaultOutbound
-        val proxyRouteTarget = if (defaultRouteTarget is XrayRouteTarget.Balancer && effectiveFallbackOutbound == XrayOutbound.Proxy) {
-            defaultRouteTarget
-        } else {
-            XrayRouteTarget.Outbound(proxyOutboundTag)
-        }
+        val defaultRouteTarget = rawCatchAllTarget
+            ?.takeIf { effectiveFallbackOutbound == XrayOutbound.Proxy }
+            ?: XrayRouteTarget.Outbound(proxyOutboundTag)
+        val proxyRouteTarget = defaultRouteTarget
 
         val appProxyOutbounds = appProxyRoutes.filter { it.outboundTag != "proxy" }.map { route ->
             buildProxyOutbound(route.server, fwmark, physicalInterface, route.outboundTag, allowIpv6)
@@ -165,6 +168,7 @@ internal class RawConfigTunInjector(
                 dnsProxyInboundTags = dnsProxyInboundTags,
             ),
             raw = rawRouting,
+            replacedInboundTags = replacedInboundTags,
             dataInboundTags = dataInboundTags,
             useProfileDns = profileDns != null,
             appProxyRoutes = appProxyRoutes,
@@ -188,6 +192,7 @@ internal class RawConfigTunInjector(
     private fun mergeRouting(
         generated: JsonObject,
         raw: JsonObject?,
+        replacedInboundTags: Set<String>,
         dataInboundTags: List<String>,
         useProfileDns: Boolean,
         appProxyRoutes: List<AppProxyRoute>,
@@ -208,7 +213,8 @@ internal class RawConfigTunInjector(
         }
         val fallbackCount = appProxyRoutes.count { it.applyRoutingRules }
         val rawRules = (raw?.get("rules") as? JsonArray).orEmpty().flatMap { rawRule ->
-            val original = rawRule as? JsonObject ?: return@flatMap listOf(rawRule to false)
+            val rawRuleObject = rawRule as? JsonObject ?: return@flatMap listOf(rawRule to false)
+            val original = rawRuleObject.withRewrittenInboundTags(replacedInboundTags, dataInboundTags)
             val isRoutineDefault = original.isRoutineDefaultRoute()
             val target = original.routeTarget()
             val targetsDefaultProxy = target == XrayRouteTarget.Outbound(proxyOutboundTag) ||
@@ -377,7 +383,8 @@ internal class RawConfigTunInjector(
 
     private fun proxyCandidateIndex(outbounds: List<JsonObject>): Int {
         val canonicalIndex = outbounds.indexOfFirst { outbound ->
-            outbound["tag"]?.jsonPrimitive?.contentOrNull.equals("proxy", ignoreCase = true)
+            outbound["tag"]?.jsonPrimitive?.contentOrNull.equals("proxy", ignoreCase = true) &&
+                outbound["protocol"]?.jsonPrimitive?.contentOrNull?.lowercase() !in NON_PROXY_OUTBOUND_PROTOCOLS
         }
         if (canonicalIndex >= 0) return canonicalIndex
 
@@ -397,7 +404,9 @@ internal class RawConfigTunInjector(
 
     private fun JsonObject?.defaultTcpRouteTarget(): XrayRouteTarget? = (this?.get("rules") as? JsonArray)
         ?.mapNotNull { it as? JsonObject }
-        ?.firstNotNullOfOrNull { rule -> rule.takeIf { it.isCatchAllTcpRoute() }?.routeTarget() }
+        ?.firstNotNullOfOrNull { rule ->
+            rule.takeIf { it.isCatchAllTcpRoute() }?.routeTarget()
+        }
 
     private fun JsonObject.isCatchAllTcpRoute(): Boolean {
         if (keys.any { it !in ROUTINE_DEFAULT_ROUTE_FIELDS }) return false

@@ -174,6 +174,41 @@ class ActiveConfigRuntimeIdentityTest {
     }
 
     @Test
+    fun `switching an edited config between TUN and TPROXY rewrites tunnel inbound tags in routing rules`() {
+        val editedFromTun = """
+            {
+              "inbounds": [{ "tag": "tun-in", "protocol": "tun" }],
+              "outbounds": [{ "tag": "proxy", "protocol": "vless" }],
+              "routing": {
+                "rules": [
+                  { "type": "field", "inboundTag": ["tun-in"], "domain": ["example.com"], "outboundTag": "proxy" },
+                  { "type": "field", "inboundTag": ["default-dns"], "outboundTag": "proxy" }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val patchedToTproxy = generator.applyRuntimeIdentity(
+            configJson = editedFromTun,
+            tunName = "TPROXY",
+            inbounds = listOf(
+                XrayInbound.Tproxy(port = 41001, tag = "tproxy-in-default", allowIpv6 = false),
+                XrayInbound.Tproxy(port = 41002, tag = "app-in-9", allowIpv6 = false),
+            ),
+        ).parse()
+
+        val rules = patchedToTproxy.getValue("routing").jsonObject.getValue("rules").jsonArray.map { it.jsonObject }
+        assertEquals(
+            listOf("tproxy-in-default", "app-in-9"),
+            rules[0].getValue("inboundTag").jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals(
+            listOf("default-dns"),
+            rules[1].getValue("inboundTag").jsonArray.map { it.jsonPrimitive.content },
+        )
+    }
+
+    @Test
     fun `an unusable document returns null so the caller can fall back to generation`() {
         assertNull(generator.applyRuntimeIdentity(configJson = "not json at all", tunName = "xray0"))
         assertNull(generator.applyRuntimeIdentity(configJson = "[1, 2, 3]", tunName = "xray0"))

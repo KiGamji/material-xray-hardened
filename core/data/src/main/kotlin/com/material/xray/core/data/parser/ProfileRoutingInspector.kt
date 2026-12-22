@@ -1,5 +1,6 @@
 package com.material.xray.core.data.parser
 
+import com.material.xray.core.model.NON_PROXY_OUTBOUND_PROTOCOLS
 import com.material.xray.core.model.ProfileRoutingOverride
 import com.material.xray.core.model.RoutingRule
 import com.material.xray.core.model.RoutingRuleOperator
@@ -76,6 +77,7 @@ object ProfileRoutingInspector {
         "balancerTag",
         "network",
     )
+    private val builtinNonProxyTags = setOf("direct", "block", "dns-out")
 
     fun inspect(rawConfigJson: String): ProfileRouting? = inspect(rawConfigJson, emptyList())
 
@@ -89,10 +91,17 @@ object ProfileRoutingInspector {
         val routing = root?.get("routing") as? JsonObject
         if (routing == null && overrides.none(ProfileRoutingOverride::orphaned)) return null
         val rawRules = routing?.get("rules") as? JsonArray ?: JsonArray(emptyList())
+        val nonProxyTags = builtinNonProxyTags + (root?.get("outbounds") as? JsonArray)
+            .orEmpty()
+            .mapNotNull { it as? JsonObject }
+            .mapNotNull { outbound ->
+                val protocol = outbound.string("protocol")?.lowercase()
+                outbound.string("tag")?.lowercase()?.takeIf { protocol in NON_PROXY_OUTBOUND_PROTOCOLS }
+            }
         val matchedOverrides = overrides.matchingRules(rawRules)
         val rules = rawRules.mapIndexedNotNull { index, element ->
             val rule = element as? JsonObject ?: return@mapIndexedNotNull null
-            if (rule.isRoutineDefaultRoute()) return@mapIndexedNotNull null
+            if (rule.isRoutineDefaultRoute(nonProxyTags)) return@mapIndexedNotNull null
             describeRule(rule, index, matchedOverrides[index])
         }.sortedBy { matchedOverrides[it.originalIndex]?.position ?: it.originalIndex }
         val orphanedRules = overrides.filter(ProfileRoutingOverride::orphaned).mapNotNull { override ->
@@ -199,8 +208,11 @@ object ProfileRoutingInspector {
         else -> emptyList()
     }
 
-    private fun JsonObject.isRoutineDefaultRoute(): Boolean {
-        if (string("outboundTag") == null && string("balancerTag") == null) return false
+    private fun JsonObject.isRoutineDefaultRoute(nonProxyTags: Set<String>): Boolean {
+        val outboundTag = string("outboundTag")
+        val balancerTag = string("balancerTag")
+        if (outboundTag == null && balancerTag == null) return false
+        if (outboundTag != null && outboundTag.lowercase() in nonProxyTags) return false
         if (keys.any { it !in routineDefaultRouteFields }) return false
         val networks = stringList("network")
             .flatMap { it.split(',') }

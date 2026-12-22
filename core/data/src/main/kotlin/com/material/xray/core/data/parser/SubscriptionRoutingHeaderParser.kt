@@ -28,14 +28,18 @@ object SubscriptionRoutingHeaderParser {
         HappRuleGroup("direct", "Direct", "DirectSites", "DirectIp"),
     )
     private val happRuleGroupsByTag = happRuleGroups.associateBy(HappRuleGroup::outboundTag)
-    private val unsupportedRuleFields = setOf(
-        "attrs",
-        "balancerTag",
-        "inboundTag",
-        "network",
-        "source",
-        "sourcePort",
-        "user",
+    private val supportedRuleFields = setOf(
+        "type",
+        "id",
+        "name",
+        "__name__",
+        "ruleTag",
+        "enabled",
+        "outboundTag",
+        "domain",
+        "ip",
+        "port",
+        "protocol",
     )
     private val json = Json { ignoreUnknownKeys = true }
     private val routingDisabledValues = setOf("0", "false", "off", "no")
@@ -149,7 +153,7 @@ object SubscriptionRoutingHeaderParser {
     private fun parseRule(index: Int, element: JsonElement): RoutingRule? {
         val rule = element as? JsonObject ?: return null
         if (rule.string("type")?.equals("field", ignoreCase = true) != true) return null
-        if (rule.keys.any { it in unsupportedRuleFields }) return null
+        if (rule.keys.any { it !in supportedRuleFields }) return null
         val outboundTag = rule.string("outboundTag") ?: return null
         return RoutingRule(
             id = rule.string("id") ?: "subscription-rule-${index + 1}",
@@ -160,7 +164,7 @@ object SubscriptionRoutingHeaderParser {
             port = rule.string("port"),
             protocols = rule.stringList("protocol"),
             enabled = (rule["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true,
-        )
+        ).takeUnless(RoutingRule::matchesAllTraffic)
     }
 
     private fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)

@@ -989,6 +989,81 @@ class RawConfigTunInjectorTest {
         assertEquals("block", defaultServerFallback.getValue("outboundTag").jsonPrimitive.content)
     }
 
+    @Test
+    fun `rewrites raw tun inbound tags onto TPROXY inbounds and prevents direct catch-all from hijacking DNS`() {
+        val result = injector.inject(
+            rawJson = """
+                {
+                  "inbounds": [
+                    {"tag":"dns-in","port":53,"protocol":"dokodemo-door"},
+                    {"tag":"tun-in","protocol":"tun"}
+                  ],
+                  "outbounds": [
+                    {"tag":"proxy","protocol":"vless","settings":{}},
+                    {"tag":"direct","protocol":"freedom","settings":{}}
+                  ],
+                  "routing": {"rules": [
+                    {"type":"field","inboundTag":["dns-in"],"outboundTag":"dns-out"},
+                    {"type":"field","inboundTag":["tun-in"],"domain":["geosite:geolocation-!cn"],"outboundTag":"proxy"},
+                    {"type":"field","network":"tcp,udp","outboundTag":"direct"}
+                  ]}
+                }
+            """.trimIndent(),
+            tunName = "TPROXY",
+            fwmark = 0x20000,
+            dnsServers = "https://1.1.1.1/dns-query",
+            domesticDnsServers = "",
+            logLevel = XrayLogLevel.Error,
+            defaultOutbound = XrayOutbound.Proxy,
+            bypassLan = false,
+            routingRules = emptyList(),
+            appProxyRoutes = listOf(
+                AppProxyRoute(
+                    inboundTag = "app-in-7",
+                    routeIndex = 1,
+                    outboundTag = "app-proxy-7",
+                    server = server("Specific"),
+                    applyRoutingRules = true,
+                ),
+            ),
+            physicalInterface = null,
+            inbounds = listOf(
+                XrayInbound.Tproxy(port = 48321, tag = "tproxy-in-default", allowIpv6 = false),
+                XrayInbound.Tproxy(port = 48322, tag = "app-in-7", allowIpv6 = false),
+            ),
+        )
+        val rules = json.parseToJsonElement(result).jsonObject.getValue("routing").jsonObject
+            .getValue("rules").jsonArray.map { it.jsonObject }
+
+        // Port-53 dns-in rule is NOT broadened onto general TPROXY traffic inbounds.
+        val dnsInRule = rules.first { it["outboundTag"]?.jsonPrimitive?.content == "dns-out" && it["port"] == null }
+        assertEquals(listOf("dns-in"), dnsInRule.getValue("inboundTag").jsonArray.map { it.jsonPrimitive.content })
+
+        // tun-in rule is rewritten to active TPROXY data inbounds and scoped for app-in-7 too.
+        val rewrittenProxyRule = rules.first {
+            it["domain"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "geosite:geolocation-!cn" &&
+                it["outboundTag"]?.jsonPrimitive?.content == "proxy"
+        }
+        assertEquals(
+            listOf("tproxy-in-default", "app-in-7"),
+            rewrittenProxyRule.getValue("inboundTag").jsonArray.map { it.jsonPrimitive.content },
+        )
+        val scopedAppRule = rules.first {
+            it["domain"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "geosite:geolocation-!cn" &&
+                it["outboundTag"]?.jsonPrimitive?.content == "app-proxy-7"
+        }
+        assertEquals(
+            listOf("app-in-7"),
+            scopedAppRule.getValue("inboundTag").jsonArray.map { it.jsonPrimitive.content },
+        )
+
+        // Xray's default-dns server rule keeps routing through proxy rather than the trailing direct catch-all.
+        val defaultDnsRule = rules.first {
+            it["inboundTag"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "default-dns"
+        }
+        assertEquals("proxy", defaultDnsRule.getValue("outboundTag").jsonPrimitive.content)
+    }
+
     private fun server(name: String) = ServerConfig(
         protocol = Protocol.VLESS,
         name = name,

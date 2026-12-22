@@ -274,6 +274,13 @@ class ConfigGenerator {
     ): String? {
         val original = runCatching { json.parseToJsonElement(configJson) as? JsonObject }.getOrNull() ?: return null
         val effectiveInbounds = inbounds ?: listOf(XrayInbound.Tun(tunName, TUN_INBOUND_TAG, tunMtu))
+        val replacedInboundTags = replacedTrafficInboundTags(
+            original["inbounds"] as? JsonArray,
+            effectiveInbounds,
+        )
+        val dataInboundTags = effectiveInbounds
+            .filter { it.tag != XRAY_LATENCY_PROBE_INBOUND_TAG && it !is XrayInbound.DnsProxy }
+            .map { it.tag }
         val effectiveSniffingMode = when {
             original["fakedns"] != null -> SniffingMode.FakeDns
             sniffingMode == SniffingMode.FakeDns -> SniffingMode.Override
@@ -282,6 +289,9 @@ class ConfigGenerator {
 
         val patched = original.toMutableMap()
         patched["inbounds"] = buildJsonArray { effectiveInbounds.forEach { add(it.toJson(effectiveSniffingMode)) } }
+        (original["routing"] as? JsonObject)?.let { routing ->
+            patched["routing"] = rewriteRoutingInboundTags(routing, replacedInboundTags, dataInboundTags)
+        }
         (original["outbounds"] as? JsonArray)?.let { outbounds ->
             val migrated = migrateLegacyOutbounds(outbounds)
             patched["outbounds"] = if (outboundMark != null || clearOutboundInterfaces) {

@@ -224,5 +224,30 @@ class SubscriptionRoutingHeaderParserTest {
         assertNull(SubscriptionRoutingHeaderParser.parseGeoData(invalidUrlHeaders))
     }
 
+    @Test
+    fun `xray routing header drops rules with unknown keys or empty conditions instead of creating direct catch-alls`() {
+        val payload = """
+            {
+              "rules": [
+                {"type": "field", "domains": ["typo-plural.example"], "outboundTag": "direct"},
+                {"type": "field", "sourceIP": ["10.0.0.0/8"], "outboundTag": "direct"},
+                {"type": "field", "outboundTag": "direct"},
+                {"type": "field", "domain": ["", "   "], "outboundTag": "direct"},
+                {"type": "field", "ruleTag": "valid-ru", "domain": ["domain:ru"], "outboundTag": "direct"}
+              ]
+            }
+        """.trimIndent()
+        val headers = Headers.headersOf(
+            "routing",
+            Base64.getEncoder().encodeToString(payload.toByteArray()),
+        )
+
+        val routing = requireNotNull(SubscriptionRoutingHeaderParser.parse(headers))
+
+        assertEquals(1, routing.rules.size)
+        assertEquals(listOf("domain:ru"), routing.rules.single().domains)
+        assertEquals("direct", routing.rules.single().outboundTag)
+    }
+
     private fun happRoutingLink(payload: String, action: String = "add"): String = "happ://routing/$action/${Base64.getEncoder().encodeToString(payload.toByteArray())}"
 }
