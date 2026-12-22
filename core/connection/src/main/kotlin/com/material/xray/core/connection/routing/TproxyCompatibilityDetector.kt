@@ -127,16 +127,14 @@ class TproxyCompatibilityDetector(
                 rules.error.takeIf { it.isNotBlank() },
             )
         }
-        val unownedOverlap = overlappingFwmarkRules(rules.output, MARK_PREFIX, MARK_MASK).any { rule ->
-            rule.priority <= TproxyManager.RULE_PRIORITY &&
-                !isOtherVpnMirrorRule(rule) &&
-                (
-                    rule.priority != TproxyManager.RULE_PRIORITY ||
-                        rule.value != MARK_PREFIX.toUInt() ||
-                        rule.mask != MARK_MASK.toUInt()
-                    )
-        }
-        if (unownedOverlap) {
+        val unownedConflict = hasConflictingHighPriorityPolicyRules(
+            output = rules.output,
+            value = MARK_PREFIX,
+            mask = MARK_MASK,
+            maxPriority = TproxyManager.RULE_PRIORITY,
+            allowOwnedAtMaxPriority = true,
+        )
+        if (unownedConflict) {
             return TproxyCompatibility.Unsupported(TproxyCompatibility.Reason.MarkNamespaceConflict)
         }
 
@@ -527,21 +525,80 @@ internal data class FwmarkRule(
     val mask: UInt,
 )
 
+private val FWMARK_RULE_PATTERN = Regex("""\b(not\s+)?fwmark\s+(0x[0-9a-fA-F]+|[0-9]+)(?:/(0x[0-9a-fA-F]+|[0-9]+))?""")
+
 internal fun overlappingFwmarkRules(output: String, value: Int, mask: Int): List<FwmarkRule> {
     val targetValue = value.toUInt()
     val targetMask = mask.toUInt()
     return output.lineSequence().mapNotNull { line ->
         val priority = line.substringBefore(':').trim().toIntOrNull() ?: return@mapNotNull null
-        val encoded = Regex("\\bfwmark\\s+(0x[0-9a-fA-F]+|[0-9]+)(?:/(0x[0-9a-fA-F]+|[0-9]+))?")
-            .find(line)
-            ?: return@mapNotNull null
-        val ruleValue = encoded.groupValues[1].parseUInt() ?: return@mapNotNull null
-        val ruleMask = encoded.groupValues[2].takeIf(String::isNotEmpty)?.parseUInt() ?: UInt.MAX_VALUE
-        FwmarkRule(priority, ruleValue, ruleMask).takeIf {
+        val encoded = FWMARK_RULE_PATTERN.find(line) ?: return@mapNotNull null
+        val negated = encoded.groupValues[1].isNotEmpty()
+        val ruleValue = encoded.groupValues[2].parseUInt() ?: return@mapNotNull null
+        val ruleMask = encoded.groupValues[3].takeIf(String::isNotEmpty)?.parseUInt() ?: UInt.MAX_VALUE
+        val canMatch = if (negated) {
+            (ruleMask and targetMask) != ruleMask || ((targetValue xor ruleValue) and ruleMask) != 0u
+        } else {
             ((targetValue xor ruleValue) and targetMask and ruleMask) == 0u
         }
+        FwmarkRule(priority, ruleValue, ruleMask).takeIf { canMatch }
     }.toList()
 }
+
+/**
+ * Reports whether `ip [-6] rule show` contains any policy rule at `1..maxPriority` that can divert
+ * TPROXY-marked packets before [maxPriority], including `not fwmark` and non-`fwmark` OEM rules
+ * (such as `from <wlan_ip> lookup ...` or `uidrange` overrides).
+ */
+internal fun hasConflictingHighPriorityPolicyRules(
+    output: String,
+    value: Int,
+    mask: Int,
+    maxPriority: Int,
+    allowOwnedAtMaxPriority: Boolean = false,
+): Boolean {
+    val target = FwmarkRule(maxPriority, value.toUInt(), mask.toUInt())
+    return output.lineSequence().any { rawLine ->
+        isConflictingHighPriorityRuleLine(rawLine.trim(), target, allowOwnedAtMaxPriority)
+    }
+}
+
+private fun isConflictingHighPriorityRuleLine(
+    line: String,
+    target: FwmarkRule,
+    allowOwnedAtMaxPriority: Boolean,
+): Boolean {
+    val priority = line.substringBefore(':').trim().toIntOrNull() ?: return false
+    if (priority !in 1..target.priority) return false
+    if (priority == IPV6_UNREACHABLE_PROBE_RULE_PRIORITY && IPV6_UNREACHABLE_PROBE_RULE_FWMARK in line) {
+        return false
+    }
+    val encoded = FWMARK_RULE_PATTERN.find(line)
+        ?: return !(allowOwnedAtMaxPriority && priority == target.priority && "iif lo uidrange " in line)
+    val negated = encoded.groupValues[1].isNotEmpty()
+    val ruleValue = encoded.groupValues[2].parseUInt() ?: return true
+    val ruleMask = encoded.groupValues[3].takeIf(String::isNotEmpty)?.parseUInt() ?: UInt.MAX_VALUE
+    return isConflictingFwmarkPredicate(FwmarkRule(priority, ruleValue, ruleMask), negated, target, allowOwnedAtMaxPriority)
+}
+
+private fun isConflictingFwmarkPredicate(
+    rule: FwmarkRule,
+    negated: Boolean,
+    target: FwmarkRule,
+    allowOwnedAtMaxPriority: Boolean,
+): Boolean {
+    if (negated) {
+        val alwaysExcluded = (rule.mask and target.mask) == rule.mask && ((target.value xor rule.value) and rule.mask) == 0u
+        return !alwaysExcluded
+    }
+    if (isOtherVpnMirrorRule(rule)) return false
+    val isOwnedTargetRule = rule.priority == target.priority && rule.value == target.value && rule.mask == target.mask
+    if (allowOwnedAtMaxPriority && isOwnedTargetRule) return false
+    return ((target.value xor rule.value) and target.mask and rule.mask) == 0u
+}
+
+private const val IPV6_UNREACHABLE_PROBE_RULE_PRIORITY = 9_989
+private const val IPV6_UNREACHABLE_PROBE_RULE_FWMARK = "fwmark 0x08000000/0x18000000"
 
 private fun String.parseUInt(): UInt? = if (startsWith("0x", ignoreCase = true)) {
     drop(2).toUIntOrNull(16)

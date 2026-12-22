@@ -239,6 +239,53 @@ class TproxyCompatibilityDetectorTest {
     }
 
     @Test
+    fun `high-priority rule conflict check catches OEM non-fwmark source rules and negated fwmark rules`() {
+        val oemSourceRule = """
+            0: from all lookup local
+            5000: from 192.168.1.50 lookup wlan0
+            13000: from all fwmark 0x10064/0x1ffff iif lo lookup 1000
+        """.trimIndent()
+        assertTrue(
+            hasConflictingHighPriorityPolicyRules(
+                output = oemSourceRule,
+                value = TproxyCompatibilityDetector.MARK_PREFIX,
+                mask = TproxyCompatibilityDetector.MARK_MASK,
+                maxPriority = TproxyManager.RULE_PRIORITY,
+            ),
+        )
+
+        val negatedFwmarkRule = """
+            0: from all lookup local
+            6000: from all not fwmark 0x20000/0x20000 lookup wlan0
+        """.trimIndent()
+        assertTrue(
+            hasConflictingHighPriorityPolicyRules(
+                output = negatedFwmarkRule,
+                value = TproxyCompatibilityDetector.MARK_PREFIX,
+                mask = TproxyCompatibilityDetector.MARK_MASK,
+                maxPriority = TproxyManager.RULE_PRIORITY,
+            ),
+        )
+
+        val cleanWithOwnedRules = """
+            0: from all lookup local
+            9980: from all fwmark 0x10000000/0x10020000 iif lo uidrange 0-99999 lookup tun1
+            9990: from all fwmark 0x10000000/0x10000000 lookup 300
+            9990: from all iif lo uidrange 10000-99999 lookup 300
+            13000: from all fwmark 0x10064/0x1ffff iif lo lookup 1000
+        """.trimIndent()
+        assertFalse(
+            hasConflictingHighPriorityPolicyRules(
+                output = cleanWithOwnedRules,
+                value = TproxyCompatibilityDetector.MARK_PREFIX,
+                mask = TproxyCompatibilityDetector.MARK_MASK,
+                maxPriority = TproxyManager.RULE_PRIORITY,
+                allowOwnedAtMaxPriority = true,
+            ),
+        )
+    }
+
+    @Test
     fun `IPv6-only failure preserves IPv4 TPROXY support`() {
         val ipv4 = TproxyCompatibility.Supported(ipv6 = false)
 

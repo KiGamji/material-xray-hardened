@@ -35,7 +35,7 @@ internal fun tproxyIpv6DnsMangleRules(
         add("$IPV6 -t mangle -A $chain -d $cidr -j RETURN")
     }
     state.standDownRoutes.filter { ':' in it }.forEach { cidr ->
-        add("$IPV6 -t mangle -A $chain -d $cidr -j RETURN")
+        addOtherVpnReturnRules(IPV6, "mangle", chain, cidr, state.otherVpnUidRanges)
     }
     tproxyUidRanges(plan.bypassUids - appUid).forEach { range ->
         add("$IPV6 -t mangle -A $chain -m owner --uid-owner ${range.tproxyArgument()} -j RETURN")
@@ -56,7 +56,7 @@ internal fun tproxyIpv6RejectRules(
     }
     // With IPv6 off for the core, what Stand down hands over goes to the other VPN instead of being refused.
     plan.runtimeState.standDownRoutes.filter { ':' in it }.forEach { cidr ->
-        add("$IPV6 -t filter -A $chain -d $cidr -j RETURN")
+        addOtherVpnReturnRules(IPV6, "filter", chain, cidr, plan.runtimeState.otherVpnUidRanges)
     }
     tproxyUidRanges(plan.bypassUids - appUid).forEach { range ->
         add("$IPV6 -t filter -A $chain -m owner --uid-owner ${range.tproxyArgument()} -j RETURN")
@@ -142,10 +142,9 @@ internal fun tproxyOutputRules(
     tproxyOutputReturnedCidrs(tool).forEach { cidr ->
         add("$tool -t mangle -A $chain -d $cidr -j RETURN")
     }
-    // Stand down hands everything the other VPN routes, DNS included, to it. The rules below
-    // stay in place, so verification and a later resume see the usual chain.
+    // Stand down hands everything the other VPN routes, DNS included, to it for the UIDs it covers.
     state.standDownRoutes.filter { (':' in it) == (tool == IPV6) }.forEach { cidr ->
-        add("$tool -t mangle -A $chain -d $cidr -j RETURN")
+        addOtherVpnReturnRules(tool, "mangle", chain, cidr, state.otherVpnUidRanges)
     }
     // Kernel TCP TIME_WAIT / RST packets use per-CPU ctl_sk (sk_socket == NULL), so positive
     // --uid-owner rules fail to match them. Restoring their saved connmark keeps final ACKs
@@ -193,12 +192,19 @@ internal fun tproxyOutputRules(
             add("$tool -t mangle -A $chain -d $cidr -m mark ! --mark $prefix/$mask -j RETURN")
         }
     }
-    // Auto-routing leaves another VPN's own networks to it, the same way as the LAN.
+    // Auto-routing leaves another VPN's own networks to it, scoped to the UIDs that VPN covers.
     subtractCidrs(
         state.otherVpnRoutes.filter { (':' in it) == (tool == IPV6) },
         tproxyActiveFakeDnsCidrs(state, tool),
     ).forEach { cidr ->
-        add("$tool -t mangle -A $chain -d $cidr -m mark ! --mark $prefix/$mask -j RETURN")
+        addOtherVpnReturnRules(
+            tool = tool,
+            table = "mangle",
+            chain = chain,
+            cidr = cidr,
+            uidRanges = state.otherVpnUidRanges,
+            extraMatch = " -m mark ! --mark $prefix/$mask",
+        )
     }
     ruleGroups.forEach { group ->
         tproxyUidRanges(group.uids).forEach { range ->
@@ -230,6 +236,23 @@ internal fun tproxyOutputRules(
     plan.routeProfileIds.toSortedSet().forEach { profileId ->
         val range = appUidRangeForProfile(profileId)
         add("$tool -t mangle -A $chain -m owner --uid-owner ${range.tproxyArgument()} -j DROP")
+    }
+}
+
+private fun MutableList<String>.addOtherVpnReturnRules(
+    tool: String,
+    table: String,
+    chain: String,
+    cidr: String,
+    uidRanges: List<String>?,
+    extraMatch: String = "",
+) {
+    if (uidRanges == null) {
+        add("$tool -t $table -A $chain -d $cidr$extraMatch -j RETURN")
+    } else {
+        uidRanges.forEach { range ->
+            add("$tool -t $table -A $chain -m owner --uid-owner $range -d $cidr$extraMatch -j RETURN")
+        }
     }
 }
 

@@ -101,7 +101,9 @@ internal class ActiveTproxyRouting(
         val withVpnRoutes = if (tproxyState.otherVpnMode == OtherVpnMode.TunnelInTunnel) {
             tproxyState
         } else {
-            tproxyState.followingOtherVpn(environment.otherVpnRoutes())
+            val routes = environment.otherVpnRoutes()
+            val uidRanges = if (routes.isNotEmpty()) gateway.readOtherVpnUidRanges() else null
+            tproxyState.followingOtherVpn(routes, uidRanges)
         }
         val next = if (withVpnRoutes.ipv6Enabled || withVpnRoutes.dnsProxyActive) {
             withVpnRoutes
@@ -240,7 +242,7 @@ internal class ActiveTproxyRouting(
             val updatedDns = rootDnsProxy.updatePolicy(
                 pid = dnsProxyPid,
                 policy = RootDnsProxyPolicy(
-                    active = updatedTproxy.standDownRoutes.none { ':' !in it },
+                    active = updatedTproxy.standDownRoutes.none { ':' !in it } || !updatedTproxy.standDownCoversUidZero,
                     port = dnsProxyPort,
                     ipv6 = updatedTproxy.ipv6Enabled,
                     appUid = environment.appUid,
@@ -286,7 +288,7 @@ internal class ActiveTproxyRouting(
         rootDnsProxy.updatePolicy(
             pid = dnsProxyPid,
             policy = RootDnsProxyPolicy(
-                active = tproxyState.standDownRoutes.none { ':' !in it },
+                active = tproxyState.standDownRoutes.none { ':' !in it } || !tproxyState.standDownCoversUidZero,
                 port = dnsProxyPort,
                 ipv6 = tproxyState.ipv6Enabled,
                 appUid = environment.appUid,

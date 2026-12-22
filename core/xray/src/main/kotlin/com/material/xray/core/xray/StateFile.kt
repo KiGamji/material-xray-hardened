@@ -30,8 +30,10 @@ data class TproxyRuntimeState(
     val otherVpnMode: OtherVpnMode = OtherVpnMode.default,
     /** Another VPN's own networks, which local apps reach through that VPN rather than the core. */
     val otherVpnRoutes: List<String> = emptyList(),
-    /** What Stand down hands to another VPN claiming the internet: everything it routes, for every app. */
+    /** What Stand down hands to another VPN claiming the internet: everything it routes, for every app it covers. */
     val standDownRoutes: List<String> = emptyList(),
+    /** Kernel `uidrange`s (`"start-end"`) actually routed by the other VPN, or null when unscoped. */
+    val otherVpnUidRanges: List<String>? = null,
     /** Whether IPv6-disabled TPROXY also rejects system-resolver (netd) IPv6 DNS/DoT so it falls back to IPv4. */
     val rejectSystemIpv6Dns: Boolean = true,
     /** Whether IPv6-disabled TPROXY installs an unreachable IPv6 policy-routing table for managed apps. */
@@ -50,7 +52,20 @@ data class TproxyRuntimeState(
 
     /** Whether IPv6-disabled TPROXY currently enforces an unreachable IPv6 routing table for managed apps. */
     val hasActiveIpv6UnreachableRouting: Boolean
-        get() = !ipv6Enabled && ipv6UnreachableRouting && standDownRoutes.none { ':' in it && it.endsWith("/0") }
+        get() = !ipv6Enabled &&
+            ipv6UnreachableRouting &&
+            (standDownRoutes.none { ':' in it && it.endsWith("/0") } || !standDownCoversUidZero)
+
+    /** Whether Stand down currently hands system-wide UID 0 / full-device traffic to the other VPN. */
+    val standDownCoversUidZero: Boolean
+        get() {
+            val ranges = otherVpnUidRanges ?: return true
+            return ranges.any { range ->
+                val start = range.substringBefore('-').toIntOrNull() ?: return@any false
+                val end = range.substringAfter('-', range).toIntOrNull() ?: return@any false
+                0 in start..end
+            }
+        }
 
     /** Whether this state installs any `ip -6` policy rules or routes in [routeTable]. */
     val usesIpv6Routing: Boolean

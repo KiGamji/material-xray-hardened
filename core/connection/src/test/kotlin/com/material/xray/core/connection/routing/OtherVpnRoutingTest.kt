@@ -195,6 +195,45 @@ class OtherVpnRoutingTest {
         assertTrue(isOtherVpnMirrorRule(rules.single()))
     }
 
+    @Test
+    fun `single-app and work-profile VPNs scope AutoRouting and StandDown returns to covered UIDs only`() {
+        val workVpnRules = """
+            0:	from all lookup local
+            13000:	from all fwmark 0x0/0x20000 iif lo uidrange 1010000-1099999 lookup tun1
+            20000:	from all fwmark 0x0/0x30000 iif lo uidrange 10180-10180 lookup tun2
+        """.trimIndent()
+        val coveredRanges = otherVpnCoveredUidRanges(workVpnRules)
+        assertEquals(listOf("10180", "1010000-1099999"), coveredRanges)
+
+        val scopedStandDownState = TproxyManager.createRuntimeState(
+            routeTable = 300,
+            groups = listOf(Long.MAX_VALUE to "tproxy-in-default"),
+            ports = listOf(48_321),
+            allowIpv6 = false,
+            otherVpnMode = OtherVpnMode.StandDown,
+            otherVpnRoutes = listOf("0.0.0.0/0", "::/0"),
+            otherVpnUidRanges = coveredRanges,
+            ipv6UnreachableRouting = true,
+        )
+        val scopedStandDownPlan = TproxyTrafficPlan(
+            runtimeState = scopedStandDownState,
+            groups = listOf(TproxyTrafficGroup(scopedStandDownState.groups.single(), emptySet(), isBase = true)),
+            bypassUids = setOf(APP_UID),
+            routeProfileIds = setOf(0, 10),
+        )
+        assertFalse(scopedStandDownState.standDownCoversUidZero)
+        assertTrue(scopedStandDownState.hasActiveIpv6UnreachableRouting)
+        val standDownCommand = TproxyManager.activationCommand(scopedStandDownPlan, APP_UID)
+        assertFalse(standDownCommand.contains("-A MXOA278b -d 0.0.0.0/0 -j RETURN"))
+        assertTrue(standDownCommand.contains("-A MXOA278b -m owner --uid-owner 10180 -d 0.0.0.0/0 -j RETURN"))
+        assertTrue(standDownCommand.contains("-A MXOA278b -m owner --uid-owner 1010000-1099999 -d 0.0.0.0/0 -j RETURN"))
+
+        // Ghost disconnecting VPN with 0 kernel rules emits zero bypasses.
+        val ghostState = scopedStandDownState.followingOtherVpn(listOf("0.0.0.0/0"), emptyList())
+        assertTrue(ghostState.standDownRoutes.isEmpty())
+        assertTrue(ghostState.otherVpnRoutes.isEmpty())
+    }
+
     private fun plan(
         allowIpv6: Boolean = false,
         otherVpnRoutes: List<String> = emptyList(),

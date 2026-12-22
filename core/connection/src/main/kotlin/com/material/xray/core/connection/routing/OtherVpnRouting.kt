@@ -93,11 +93,26 @@ fun otherVpnStandDownRoutes(routes: List<String>): List<String> = routes.mapNotN
     .map(Cidr::toString)
     .sorted()
 
-/** This state with what its mode leaves to another VPN that publishes [routes]. */
-fun TproxyRuntimeState.followingOtherVpn(routes: List<String>): TproxyRuntimeState = copy(
-    otherVpnRoutes = if (otherVpnMode == OtherVpnMode.TunnelInTunnel) emptyList() else otherVpnBypassRoutes(routes, bypassLan, ipv6Enabled),
-    standDownRoutes = if (otherVpnMode == OtherVpnMode.StandDown) otherVpnStandDownRoutes(routes) else emptyList(),
-)
+/** This state with what its mode leaves to another VPN that publishes [routes] for [uidRanges]. */
+fun TproxyRuntimeState.followingOtherVpn(
+    routes: List<String>,
+    uidRanges: List<String>? = otherVpnUidRanges,
+): TproxyRuntimeState {
+    val effectiveRoutes = if (uidRanges != null && uidRanges.isEmpty()) emptyList() else routes
+    return copy(
+        otherVpnRoutes = if (otherVpnMode == OtherVpnMode.TunnelInTunnel) {
+            emptyList()
+        } else {
+            otherVpnBypassRoutes(effectiveRoutes, bypassLan, ipv6Enabled)
+        },
+        standDownRoutes = if (otherVpnMode == OtherVpnMode.StandDown) {
+            otherVpnStandDownRoutes(effectiveRoutes)
+        } else {
+            emptyList()
+        },
+        otherVpnUidRanges = if (otherVpnMode == OtherVpnMode.TunnelInTunnel) null else uidRanges,
+    )
+}
 
 private fun outermost(routes: List<Cidr>): List<Cidr> = routes.filterNot { route -> routes.any { it != route && it.contains(route) } }.distinct()
 
@@ -143,6 +158,39 @@ internal data class MirroredVpnRule(val firstUid: Int, val lastUid: Int, val tab
             MirroredVpnRule(first.toIntOrNull() ?: return@mapNotNull null, last.toIntOrNull() ?: return@mapNotNull null, table)
         }.toSet()
     }
+}
+
+private val ANY_VPN_UID_RULE = Regex(
+    """^\d+:\s+from all fwmark 0x0/0x[23]0000 (?:iif lo )?uidrange (\d+)-(\d+) lookup ([A-Za-z0-9_.-]{1,32})\s*$""",
+)
+
+/**
+ * Extracts and merges the `uidrange` intervals (`"start-end"`) covered by another app's Android
+ * `VpnService` (both secure `0x0/0x20000` and bypassable `0x0/0x30000` rules) from `ip rule show`.
+ */
+internal fun otherVpnCoveredUidRanges(listing: String): List<String> {
+    val intervals = listing.lineSequence()
+        .mapNotNull { line ->
+            val match = ANY_VPN_UID_RULE.matchEntire(line.trim()) ?: return@mapNotNull null
+            val start = match.groupValues[1].toIntOrNull() ?: return@mapNotNull null
+            val end = match.groupValues[2].toIntOrNull() ?: return@mapNotNull null
+            if (start < 0 || end < start) null else start..end
+        }
+        .sortedWith(compareBy<IntRange> { it.first }.thenBy { it.last })
+        .toList()
+    if (intervals.isEmpty()) return emptyList()
+    val merged = mutableListOf<IntRange>()
+    var current = intervals.first()
+    for (next in intervals.drop(1)) {
+        current = if (next.first.toLong() <= current.last.toLong() + 1L) {
+            current.first..maxOf(current.last, next.last)
+        } else {
+            merged += current
+            next
+        }
+    }
+    merged += current
+    return merged.map { range -> if (range.first == range.last) "${range.first}" else "${range.first}-${range.last}" }
 }
 
 internal fun subtractCidr(candidate: Cidr, exclusion: Cidr): List<Cidr> = when {

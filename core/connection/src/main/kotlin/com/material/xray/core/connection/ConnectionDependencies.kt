@@ -212,6 +212,7 @@ interface TproxyRoutingGateway {
     fun usesDynamicLocalAddresses(): Boolean = false
     suspend fun localAddressesChanged(): Boolean = false
     suspend fun readLocalAddresses(includeIpv6: Boolean): List<String>
+    suspend fun readOtherVpnUidRanges(): List<String>? = null
     suspend fun installGuard(plan: TproxyTrafficPlan): TunManager.RoutingResult
     suspend fun activate(plan: TproxyTrafficPlan): TunManager.RoutingResult
     suspend fun update(plan: TproxyTrafficPlan, currentSlot: String): TunManager.RoutingResult
@@ -272,6 +273,13 @@ class TproxyManagerRoutingGateway(
         val ipv6UnreachableRouting = existingState?.ipv6UnreachableRouting
             ?: (!allowIpv6 && manager.supportsIpv6UnreachableRouting())
         val connmarkTracking = existingState?.connmarkTracking ?: manager.supportsConnmarkTracking()
+        val otherVpnUidRanges = existingState?.otherVpnUidRanges ?: if (
+            otherVpnMode != OtherVpnMode.TunnelInTunnel && otherVpnRoutes.isNotEmpty()
+        ) {
+            manager.readOtherVpnUidRanges()
+        } else {
+            null
+        }
         val state = existingState ?: TproxyManager.createRuntimeState(
             routeTable = routeTable + TPROXY_ROUTE_TABLE_OFFSET,
             groups = routeIdentities,
@@ -283,6 +291,7 @@ class TproxyManagerRoutingGateway(
             dynamicLocalAddresses = dynamicLocalAddresses,
             otherVpnMode = otherVpnMode,
             otherVpnRoutes = otherVpnRoutes,
+            otherVpnUidRanges = otherVpnUidRanges,
             rejectSystemIpv6Dns = rejectSystemIpv6Dns,
             ipv6UnreachableRouting = ipv6UnreachableRouting,
             dnsProxyActive = dnsProxyActive,
@@ -311,6 +320,7 @@ class TproxyManagerRoutingGateway(
     override fun usesDynamicLocalAddresses(): Boolean = manager.usesDynamicLocalAddresses()
     override suspend fun localAddressesChanged(): Boolean = manager.localAddressesChanged()
     override suspend fun readLocalAddresses(includeIpv6: Boolean): List<String> = manager.readLocalAddresses(includeIpv6)
+    override suspend fun readOtherVpnUidRanges(): List<String> = manager.readOtherVpnUidRanges()
 
     override suspend fun installGuard(plan: TproxyTrafficPlan): TunManager.RoutingResult = manager.installGuard(plan)
     override suspend fun activate(plan: TproxyTrafficPlan): TunManager.RoutingResult = manager.activate(plan)

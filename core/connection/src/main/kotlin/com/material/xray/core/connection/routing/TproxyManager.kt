@@ -47,6 +47,11 @@ class TproxyManager internal constructor(
 
     internal suspend fun readLocalAddresses(includeIpv6: Boolean): List<String> = LocalAddresses.read(includeIpv6, executeCommand)
 
+    internal suspend fun readOtherVpnUidRanges(): List<String> {
+        val listing = executeCommand("ip rule show")
+        return if (listing.isSuccess) otherVpnCoveredUidRanges(listing.output) else emptyList()
+    }
+
     fun usesDynamicLocalAddresses(): Boolean = dynamicLocalAddresses
 
     suspend fun localAddressesChanged(): Boolean {
@@ -134,9 +139,12 @@ class TproxyManager internal constructor(
             return TunManager.RoutingResult(success = false, error = "TPROXY namespace inspection returned invalid output")
         }
         if (
-            overlappingFwmarkRules(sections[0], state.markPrefix, state.markMask).any {
-                it.priority <= state.rulePriority && !isOtherVpnMirrorRule(it)
-            }
+            hasConflictingHighPriorityPolicyRules(
+                output = sections[0],
+                value = state.markPrefix,
+                mask = state.markMask,
+                maxPriority = state.rulePriority,
+            )
         ) {
             return TunManager.RoutingResult(success = false, error = "TPROXY packet-mark namespace conflicts with an existing rule")
         }
@@ -491,6 +499,7 @@ class TproxyManager internal constructor(
             dynamicLocalAddresses: Boolean = false,
             otherVpnMode: OtherVpnMode = OtherVpnMode.default,
             otherVpnRoutes: List<String> = emptyList(),
+            otherVpnUidRanges: List<String>? = null,
             rejectSystemIpv6Dns: Boolean = true,
             ipv6UnreachableRouting: Boolean = false,
             dnsProxyActive: Boolean = false,
@@ -530,7 +539,7 @@ class TproxyManager internal constructor(
                 fakeDnsIpv4Pool = fakeDnsIpv4Pool,
                 fakeDnsIpv6Pool = fakeDnsIpv6Pool.takeIf { allowIpv6 },
                 connmarkTracking = connmarkTracking,
-            ).followingOtherVpn(otherVpnRoutes)
+            ).followingOtherVpn(otherVpnRoutes, otherVpnUidRanges)
         }
 
         /** What the output chain returns for every app, and what it adds with LAN bypass on. */

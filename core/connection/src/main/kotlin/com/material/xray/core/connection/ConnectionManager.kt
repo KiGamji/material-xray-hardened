@@ -211,7 +211,9 @@ class ConnectionManager(
                         rootDnsProxy.stop(dnsProxySetup.pid)
                         null
                     } else {
-                        val standDownActive = tproxyPlan?.runtimeState?.standDownRoutes?.any { ':' !in it } == true
+                        val standDownActive = tproxyPlan?.runtimeState?.let { state ->
+                            state.standDownRoutes.any { ':' !in it } && state.standDownCoversUidZero
+                        } == true
                         ActiveRootDnsProxy(
                             pid = dnsProxySetup.pid,
                             port = allocatedPort,
