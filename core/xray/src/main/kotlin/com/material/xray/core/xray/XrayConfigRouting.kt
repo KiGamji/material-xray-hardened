@@ -7,6 +7,7 @@ import com.material.xray.core.model.SubscriptionRouting
 import com.material.xray.core.model.XrayOutbound
 import com.material.xray.core.model.isIpv4DnsServerLiteral
 import com.material.xray.core.model.isIpv6DnsServerLiteral
+import com.material.xray.core.model.normalizeRoutingNetwork
 import com.material.xray.core.model.resolveDnsServersForIpv6
 import com.material.xray.core.model.toXrayRules
 import kotlinx.serialization.json.JsonArray
@@ -332,10 +333,13 @@ private fun directDomains(routingRules: List<RoutingRule>, bypassLan: Boolean): 
         .asSequence()
         .filter { it.enabled && it.domains.isNotEmpty() }
         .forEach { rule ->
-            // Under AND, extra IP/port/protocol qualifiers restrict the traffic match, so sending
-            // every lookup for that domain to unencrypted domestic DNS would overmatch.
-            val hasUnconditionalDomains = rule.operator == RoutingRuleOperator.OR ||
-                (rule.ips.isEmpty() && rule.port.isNullOrBlank() && rule.protocols.isEmpty())
+            // Under AND (or a single-transport network filter), extra qualifiers restrict the
+            // traffic match, so sending every lookup for that domain to domestic DNS would overmatch.
+            val hasUnconditionalDomains = normalizeRoutingNetwork(rule.network) == null &&
+                (
+                    rule.operator == RoutingRuleOperator.OR ||
+                        (rule.ips.isEmpty() && rule.port.isNullOrBlank() && rule.protocols.isEmpty())
+                    )
             if (!hasUnconditionalDomains) return@forEach
             val domains = rule.domains
                 .asSequence()

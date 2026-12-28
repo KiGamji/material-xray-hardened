@@ -32,6 +32,7 @@ data class RoutingRule(
     val domains: List<String> = emptyList(),
     val ips: List<String> = emptyList(),
     val port: String? = null,
+    val network: String? = null,
     val protocols: List<String> = emptyList(),
     val operator: RoutingRuleOperator = RoutingRuleOperator.AND,
     val enabled: Boolean = true,
@@ -41,26 +42,27 @@ data class RoutingRule(
     fun toXrayRule(): JsonObject = buildJsonObject {
         val cleanDomains = domains.cleanEntries()
         val cleanIps = ips.cleanEntries()
+        val cleanNetwork = normalizeRoutingNetwork(network)
         val cleanProtocols = protocols.cleanEntries()
         put("type", "field")
         put("outboundTag", outboundTag)
         if (cleanDomains.isNotEmpty()) put("domain", cleanDomains.asJsonArray())
         if (cleanIps.isNotEmpty()) put("ip", cleanIps.asJsonArray())
         port?.takeIf { it.isNotBlank() }?.let { put("port", it) }
+        cleanNetwork?.let { put("network", it) }
         if (cleanProtocols.isNotEmpty()) put("protocol", cleanProtocols.asJsonArray())
     }
 
     /**
-     * Reports whether this rule carries no matching condition at all.
+     * Reports whether this rule carries no effective matching condition.
      *
-     * Xray rules match on domains, IPs, ports, or protocols. When none of those are set, both
-     * [toXrayRule] and the OR expansion emit a rule that contains only `type` and `outboundTag`,
-     * which Xray treats as matching every connection and routes it to [outboundTag]. Because
-     * routing rules are evaluated in order, such a rule also shadows every rule after it.
+     * Xray-core rejects field rules that specify none of `domain`, `ip`, `port`, `network`, or
+     * `protocol` (`this rule has no effective fields`).
      */
     fun matchesAllTraffic(): Boolean = domains.cleanEntries().isEmpty() &&
         ips.cleanEntries().isEmpty() &&
         port.isNullOrBlank() &&
+        normalizeRoutingNetwork(network) == null &&
         protocols.cleanEntries().isEmpty()
 
     private fun List<String>.cleanEntries(): List<String> = map { it.trim() }.filter { it.isNotEmpty() }
@@ -70,13 +72,42 @@ data class RoutingRule(
     }
 }
 
+fun normalizeRoutingNetwork(raw: String?): String? {
+    if (!isValidRoutingNetwork(raw)) return null
+    val tokens = raw
+        ?.split(',')
+        ?.map { it.trim().lowercase(Locale.ROOT) }
+        ?.filter(String::isNotEmpty)
+        .orEmpty()
+        .toSet()
+    return when (tokens) {
+        setOf("tcp") -> "tcp"
+        setOf("udp") -> "udp"
+        else -> null
+    }
+}
+
+fun isValidRoutingNetwork(raw: String?): Boolean {
+    if (raw.isNullOrBlank()) return true
+    val tokens = raw
+        .split(',')
+        .map { it.trim().lowercase(Locale.ROOT) }
+        .filter(String::isNotEmpty)
+    return tokens.isNotEmpty() && tokens.all { it == "tcp" || it == "udp" }
+}
+
 fun RoutingRule.toXrayRules(): List<JsonObject> {
     if (operator == RoutingRuleOperator.AND) return listOf(toXrayRule())
+    val normalizedNetwork = normalizeRoutingNetwork(network)
 
-    fun base(): MutableMap<String, JsonElement> = mutableMapOf(
+    // Transport network scopes each OR clause rather than emitting a standalone `network` rule that
+    // would match every connection on that transport.
+    fun base(): MutableMap<String, JsonElement> = mutableMapOf<String, JsonElement>(
         "type" to JsonPrimitive("field"),
         "outboundTag" to JsonPrimitive(outboundTag),
-    )
+    ).apply {
+        if (normalizedNetwork != null) put("network", JsonPrimitive(normalizedNetwork))
+    }
 
     val rules = buildList {
         domains.cleanRoutingEntries().takeIf(List<String>::isNotEmpty)?.let { values ->
@@ -108,6 +139,7 @@ private data class CanonicalRoutingClause(
     val domains: Set<String>,
     val ips: Set<String>,
     val port: String?,
+    val network: String?,
     val protocols: Set<String>,
     val geoData: RoutingGeoData?,
 )
@@ -117,6 +149,7 @@ private fun RoutingRule.canonicalClauses(): Set<CanonicalRoutingClause> {
     val normalizedDomains = domains.mapNotNull(::normalizeDomainEntry).toSet()
     val normalizedIps = ips.map { it.trim().lowercase(Locale.ROOT) }.filter(String::isNotEmpty).toSet()
     val normalizedPort = normalizePort(port)
+    val normalizedNetwork = normalizeRoutingNetwork(network)
     val normalizedProtocols = protocols.map { it.trim().lowercase(Locale.ROOT) }.filter(String::isNotEmpty).toSet()
     val normalizedGeoData = geoData.normalized()
     if (operator == RoutingRuleOperator.AND) {
@@ -126,6 +159,7 @@ private fun RoutingRule.canonicalClauses(): Set<CanonicalRoutingClause> {
                 domains = normalizedDomains,
                 ips = normalizedIps,
                 port = normalizedPort,
+                network = normalizedNetwork,
                 protocols = normalizedProtocols,
                 geoData = normalizedGeoData,
             ),
@@ -133,20 +167,20 @@ private fun RoutingRule.canonicalClauses(): Set<CanonicalRoutingClause> {
     }
     val clauses = buildSet {
         if (normalizedDomains.isNotEmpty()) {
-            add(CanonicalRoutingClause(normalizedOutbound, normalizedDomains, emptySet(), null, emptySet(), normalizedGeoData))
+            add(CanonicalRoutingClause(normalizedOutbound, normalizedDomains, emptySet(), null, normalizedNetwork, emptySet(), normalizedGeoData))
         }
         if (normalizedIps.isNotEmpty()) {
-            add(CanonicalRoutingClause(normalizedOutbound, emptySet(), normalizedIps, null, emptySet(), normalizedGeoData))
+            add(CanonicalRoutingClause(normalizedOutbound, emptySet(), normalizedIps, null, normalizedNetwork, emptySet(), normalizedGeoData))
         }
         if (normalizedPort != null) {
-            add(CanonicalRoutingClause(normalizedOutbound, emptySet(), emptySet(), normalizedPort, emptySet(), normalizedGeoData))
+            add(CanonicalRoutingClause(normalizedOutbound, emptySet(), emptySet(), normalizedPort, normalizedNetwork, emptySet(), normalizedGeoData))
         }
         if (normalizedProtocols.isNotEmpty()) {
-            add(CanonicalRoutingClause(normalizedOutbound, emptySet(), emptySet(), null, normalizedProtocols, normalizedGeoData))
+            add(CanonicalRoutingClause(normalizedOutbound, emptySet(), emptySet(), null, normalizedNetwork, normalizedProtocols, normalizedGeoData))
         }
     }
     return clauses.ifEmpty {
-        setOf(CanonicalRoutingClause(normalizedOutbound, emptySet(), emptySet(), null, emptySet(), normalizedGeoData))
+        setOf(CanonicalRoutingClause(normalizedOutbound, emptySet(), emptySet(), null, normalizedNetwork, emptySet(), normalizedGeoData))
     }
 }
 
@@ -256,13 +290,13 @@ object RoutingRuleCatalog {
     )
 
     fun rulesFor(preset: RoutingRulePreset): List<RoutingRule> = listOf(
+        blockQuicRule(enabled = true),
+        blockAdsRule(),
         when (preset) {
             RoutingRulePreset.Russia -> ruDirectRule()
             RoutingRulePreset.China -> cnDirectRule()
             RoutingRulePreset.Iran -> irDirectRule()
         },
-        blockQuicRule(enabled = true),
-        blockAdsRule(),
     )
 
     fun presetRulesById(): Map<String, RoutingRule> = listOf(

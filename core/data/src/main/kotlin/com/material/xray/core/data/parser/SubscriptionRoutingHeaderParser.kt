@@ -4,6 +4,9 @@ import com.material.xray.core.model.RoutingGeoData
 import com.material.xray.core.model.RoutingRule
 import com.material.xray.core.model.RoutingRuleOperator
 import com.material.xray.core.model.SubscriptionRouting
+import com.material.xray.core.model.XrayOutbound
+import com.material.xray.core.model.isValidRoutingNetwork
+import com.material.xray.core.model.normalizeRoutingNetwork
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -39,6 +42,7 @@ object SubscriptionRoutingHeaderParser {
         "domain",
         "ip",
         "port",
+        "network",
         "protocol",
     )
     private val json = Json { ignoreUnknownKeys = true }
@@ -154,7 +158,9 @@ object SubscriptionRoutingHeaderParser {
         val rule = element as? JsonObject ?: return null
         if (rule.string("type")?.equals("field", ignoreCase = true) != true) return null
         if (rule.keys.any { it !in supportedRuleFields }) return null
-        val outboundTag = rule.string("outboundTag") ?: return null
+        val outboundTag = XrayOutbound.fromTagOrNull(rule.string("outboundTag"))?.tag ?: return null
+        val rawNetwork = rule.stringList("network").joinToString(",").takeIf(String::isNotEmpty)
+        if ("network" in rule && (rawNetwork == null || !isValidRoutingNetwork(rawNetwork))) return null
         return RoutingRule(
             id = rule.string("id") ?: "subscription-rule-${index + 1}",
             name = rule.string("__name__") ?: rule.string("name") ?: "Rule ${index + 1}",
@@ -162,6 +168,7 @@ object SubscriptionRoutingHeaderParser {
             domains = rule.stringList("domain"),
             ips = rule.stringList("ip"),
             port = rule.string("port"),
+            network = normalizeRoutingNetwork(rawNetwork),
             protocols = rule.stringList("protocol"),
             enabled = (rule["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true,
         ).takeUnless(RoutingRule::matchesAllTraffic)

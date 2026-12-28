@@ -6,6 +6,8 @@ import com.material.xray.core.model.RoutingRule
 import com.material.xray.core.model.RoutingRuleOperator
 import com.material.xray.core.model.ServerConfig
 import com.material.xray.core.model.XrayOutbound
+import com.material.xray.core.model.isValidRoutingNetwork
+import com.material.xray.core.model.normalizeRoutingNetwork
 import com.material.xray.core.model.toXrayRules
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -28,6 +30,7 @@ data class ProfileRoutingRule(
     val domains: List<String>,
     val ips: List<String>,
     val port: String?,
+    val network: String? = null,
     val protocols: List<String>,
     val additionalConditionFields: List<String>,
     val enabled: Boolean,
@@ -64,6 +67,7 @@ object ProfileRoutingInspector {
         "domain",
         "ip",
         "port",
+        "network",
         "protocol",
     )
     private val routineDefaultRouteFields = setOf(
@@ -129,6 +133,7 @@ object ProfileRoutingInspector {
         val target = effective.target(replacement)
         val editableRule = replacement ?: effective.toEditableRule(id, name)
         val rawElement = replacementRules?.singleOrNull() ?: replacementRules?.let(::JsonArray) ?: effective
+        val networkInfo = inspectNetworkField(effective, replacement)
         return ProfileRoutingRule(
             id = id,
             name = name,
@@ -136,11 +141,13 @@ object ProfileRoutingInspector {
             domains = replacement?.domains ?: effective.stringList("domain"),
             ips = replacement?.ips ?: effective.stringList("ip"),
             port = replacement?.port ?: effective.string("port"),
+            network = networkInfo.displayNetwork,
             protocols = replacement?.protocols ?: effective.stringList("protocol"),
             additionalConditionFields = if (replacement != null) {
                 emptyList()
             } else {
-                effective.keys.filterNot(ordinaryFields::contains).sorted()
+                val unknownFields = effective.keys.filterNot(ordinaryFields::contains)
+                (if (networkInfo.includeInAdditionalFields) unknownFields + "network" else unknownFields).sorted()
             },
             enabled = override?.enabled ?: ((original["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true),
             rawJson = prettyJson.encodeToString(rawElement),
@@ -150,6 +157,29 @@ object ProfileRoutingInspector {
             locallyModified = override != null,
             locallyEdited = replacement != null,
             orphaned = override?.orphaned == true,
+        )
+    }
+
+    private data class NetworkFieldInspection(
+        val displayNetwork: String?,
+        val includeInAdditionalFields: Boolean,
+    )
+
+    private fun inspectNetworkField(effective: JsonObject, replacement: RoutingRule?): NetworkFieldInspection {
+        if (replacement != null) {
+            return NetworkFieldInspection(normalizeRoutingNetwork(replacement.network), includeInAdditionalFields = false)
+        }
+        val rawNetwork = effective.stringList("network").joinToString(",").takeIf(String::isNotEmpty)
+        val hasNetworkKey = "network" in effective
+        val validNetwork = (!hasNetworkKey || rawNetwork != null) && isValidRoutingNetwork(rawNetwork)
+        val displayNetwork = if (validNetwork && rawNetwork != null) {
+            normalizeRoutingNetwork(rawNetwork) ?: "tcp,udp"
+        } else {
+            null
+        }
+        return NetworkFieldInspection(
+            displayNetwork = displayNetwork,
+            includeInAdditionalFields = hasNetworkKey && !validNetwork,
         )
     }
 
@@ -166,9 +196,11 @@ object ProfileRoutingInspector {
 
     private fun JsonObject.toEditableRule(id: String, name: String): RoutingRule? {
         if (string("type")?.equals("field", ignoreCase = true) == false) return null
-        val outboundTag = string("outboundTag") ?: return null
-        if (XrayOutbound.fromTagOrNull(outboundTag) == null) return null
+        val outboundTag = XrayOutbound.fromTagOrNull(string("outboundTag"))?.tag ?: return null
         if (keys.any { it !in ordinaryFields }) return null
+        val rawNetworkValues = stringList("network")
+        val rawNetwork = rawNetworkValues.joinToString(",").takeIf(String::isNotEmpty)
+        if ("network" in this && (rawNetwork == null || !isValidRoutingNetwork(rawNetwork))) return null
         return RoutingRule(
             id = id,
             name = name,
@@ -176,9 +208,10 @@ object ProfileRoutingInspector {
             domains = stringList("domain"),
             ips = stringList("ip"),
             port = string("port"),
+            network = normalizeRoutingNetwork(rawNetwork),
             protocols = stringList("protocol"),
             operator = RoutingRuleOperator.AND,
-        )
+        ).takeUnless(RoutingRule::matchesAllTraffic)
     }
 
     private fun List<ProfileRoutingOverride>.matchingRules(rules: JsonArray): Map<Int, ProfileRoutingOverride> {

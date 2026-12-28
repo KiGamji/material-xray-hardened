@@ -221,8 +221,11 @@ fun resolveProviderGeoData(
         val ips = rule.ips.mapNotNull { resolver.resolveIp(it, geoData.geoipUrl) }
         val next = rule.copy(domains = domains, ips = ips)
         val lostCondition = (rule.domains.isNotEmpty() && domains.isEmpty()) || (rule.ips.isNotEmpty() && ips.isEmpty())
+        val hadOrClause = rule.domains.isNotEmpty() || rule.ips.isNotEmpty() || rule.port != null || rule.protocols.isNotEmpty()
+        val hasOrClause = next.domains.isNotEmpty() || next.ips.isNotEmpty() || next.port != null || next.protocols.isNotEmpty()
         val resolvedRule = when {
             next.matchesAllTraffic() && !rule.matchesAllTraffic() -> null
+            rule.operator == RoutingRuleOperator.OR && hadOrClause && !hasOrClause -> null
             rule.operator == RoutingRuleOperator.AND && lostCondition -> null
             else -> next
         }

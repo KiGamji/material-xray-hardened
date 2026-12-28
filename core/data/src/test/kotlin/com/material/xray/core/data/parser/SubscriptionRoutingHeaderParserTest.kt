@@ -232,8 +232,11 @@ class SubscriptionRoutingHeaderParserTest {
                 {"type": "field", "domains": ["typo-plural.example"], "outboundTag": "direct"},
                 {"type": "field", "sourceIP": ["10.0.0.0/8"], "outboundTag": "direct"},
                 {"type": "field", "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"},
+                {"type": "field", "network": "udp", "port": "443", "outboundTag": "BLOCK"},
+                {"type": "field", "domain": ["domain:bad.example"], "outboundTag": "nonexistent-tag"},
                 {"type": "field", "domain": ["", "   "], "outboundTag": "direct"},
-                {"type": "field", "ruleTag": "valid-ru", "domain": ["domain:ru"], "outboundTag": "direct"}
+                {"type": "field", "ruleTag": "valid-ru", "domain": ["domain:ru"], "outboundTag": "DIRECT"}
               ]
             }
         """.trimIndent()
@@ -244,9 +247,12 @@ class SubscriptionRoutingHeaderParserTest {
 
         val routing = requireNotNull(SubscriptionRoutingHeaderParser.parse(headers))
 
-        assertEquals(1, routing.rules.size)
-        assertEquals(listOf("domain:ru"), routing.rules.single().domains)
-        assertEquals("direct", routing.rules.single().outboundTag)
+        assertEquals(2, routing.rules.size)
+        assertEquals("udp", routing.rules[0].network)
+        assertEquals("443", routing.rules[0].port)
+        assertEquals("block", routing.rules[0].outboundTag)
+        assertEquals(listOf("domain:ru"), routing.rules[1].domains)
+        assertEquals("direct", routing.rules[1].outboundTag)
     }
 
     private fun happRoutingLink(payload: String, action: String = "add"): String = "happ://routing/$action/${Base64.getEncoder().encodeToString(payload.toByteArray())}"

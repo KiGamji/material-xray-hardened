@@ -387,6 +387,12 @@ class SubscriptionFetcherTest {
                 {
                   "type": "field",
                   "outboundTag": "direct",
+                  "domain": ["domain:unsupported-user.example"],
+                  "user": ["alice@example.com"]
+                },
+                {
+                  "type": "field",
+                  "outboundTag": "direct",
                   "domain": ["domain:network-only.example"],
                   "network": "tcp"
                 },
@@ -405,7 +411,10 @@ class SubscriptionFetcherTest {
 
         val routing = requireNotNull(SubscriptionRoutingHeaderParser.parse(headers))
 
-        assertEquals(listOf("domain:supported.example"), routing.rules.single().domains)
+        assertEquals(2, routing.rules.size)
+        assertEquals(listOf("domain:network-only.example"), routing.rules[0].domains)
+        assertEquals("tcp", routing.rules[0].network)
+        assertEquals(listOf("domain:supported.example"), routing.rules[1].domains)
     }
 
     @Test

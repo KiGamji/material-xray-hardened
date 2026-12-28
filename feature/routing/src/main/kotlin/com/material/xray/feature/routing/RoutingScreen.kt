@@ -1061,12 +1061,15 @@ internal fun routingRuleContentText(rule: RoutingRule): String {
     val portText = rule.port?.takeIf(String::isNotBlank)?.let {
         stringResource(R.string.routing_rule_port, it)
     }
+    val networkText = com.material.xray.core.model.normalizeRoutingNetwork(rule.network)?.let {
+        stringResource(R.string.routing_rule_network, formatRoutingNetworkLabel(it))
+    }
     val protocolText = compactListText(
         protocols,
         R.plurals.routing_rule_protocols,
         R.plurals.routing_rule_more_protocols,
     )
-    return listOfNotNull(domainText, ipText, portText, protocolText)
+    return listOfNotNull(domainText, ipText, portText, networkText, protocolText)
         .joinToString("\n")
         .ifBlank { stringResource(R.string.routing_no_match_content) }
 }
@@ -1076,6 +1079,9 @@ internal fun profileRoutingRuleContentText(rule: ProfileRoutingRule): String {
     val domainText = compactDomainText(rule.domains)
     val ipText = compactListText(rule.ips, R.plurals.routing_rule_ips, R.plurals.routing_rule_more_ips)
     val portText = rule.port?.let { stringResource(R.string.routing_rule_port, it) }
+    val networkText = rule.network?.takeIf(String::isNotBlank)?.let {
+        stringResource(R.string.routing_rule_network, formatRoutingNetworkLabel(it))
+    }
     val protocolText = compactListText(
         rule.protocols,
         R.plurals.routing_rule_protocols,
@@ -1084,7 +1090,7 @@ internal fun profileRoutingRuleContentText(rule: ProfileRoutingRule): String {
     val additionalText = rule.additionalConditionFields.takeIf(List<String>::isNotEmpty)?.let {
         stringResource(R.string.routing_rule_additional_conditions, it.joinToString(", "))
     }
-    return listOfNotNull(domainText, ipText, portText, protocolText, additionalText)
+    return listOfNotNull(domainText, ipText, portText, networkText, protocolText, additionalText)
         .joinToString("\n")
         .ifBlank { stringResource(R.string.routing_no_match_content) }
 }
@@ -1129,6 +1135,7 @@ private fun ProfileRoutingRule.toViewerRequest(): RoutingRuleViewerRequest = Rou
     domains = domains,
     ips = ips,
     port = port,
+    network = network,
     protocols = protocols,
     targetKind = when (target) {
         is ProfileRoutingTarget.Outbound -> RoutingRuleViewerTargetKind.Outbound

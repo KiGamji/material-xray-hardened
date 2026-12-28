@@ -106,15 +106,16 @@
     <string name="routing_ips_supporting_text">Через запятую. Пример: geoip:ru, 1.2.3.0/24</string>
     <string name="routing_port_label">Порт</string>
     <string name="routing_port_supporting_text">Один порт или диапазон, например: 443 или 0–65535</string>
+    <string name="routing_network_label">Транспорт</string>
+    <string name="routing_network_all_label">TCP и UDP</string>
+    <string name="routing_network_all_description">Применять и к TCP, и к UDP-соединениям.</string>
+    <string name="routing_network_tcp_description">Применять только к TCP-соединениям.</string>
+    <string name="routing_network_udp_description">Применять только к UDP-соединениям.</string>
     <string name="routing_protocols_label">Протоколы</string>
     <string name="routing_protocols_empty_description">Если ничего не выбрано, правило применяется ко всему трафику.</string>
     <string name="routing_no_match_content">Нет условий сопоставления</string>
-    <string name="routing_catch_all_warning_title">Это правило применяется ко всему трафику</string>
-    <string name="routing_catch_all_warning_description">Не заданы ни домены, ни IP-адреса, ни порты, ни протоколы, поэтому у правила не осталось условий сопоставления. Ему будет соответствовать любое соединение, а правила ниже никогда не сработают.</string>
-    <string name="routing_catch_all_effect_proxy">Весь трафик пойдёт через прокси.</string>
-    <string name="routing_catch_all_effect_direct">Весь трафик пойдёт в обход прокси, и устройство останется незащищённым.</string>
-    <string name="routing_catch_all_effect_block">Весь трафик будет заблокирован, и связь пропадёт.</string>
-    <string name="routing_catch_all_save_anyway">Всё равно сохранить</string>
+    <string name="routing_catch_all_warning_title">В правиле не заданы условия</string>
+    <string name="routing_catch_all_warning_description">Xray не принимает правила маршрутизации без домена, IP-адреса, порта, транспорта или протокола. Добавьте хотя бы одно условие или измените «Исходящее соединение по умолчанию» в настройках.</string>
     <string name="routing_catch_all_keep_editing">Продолжить редактирование</string>
     <plurals name="routing_rule_domains">
         <item quantity="one">Домен: %1$s</item>
@@ -141,6 +142,7 @@
         <item quantity="other">%1$s и ещё %2$d IP-адреса</item>
     </plurals>
     <string name="routing_rule_port">Порт: %1$s</string>
+    <string name="routing_rule_network">Транспорт: %1$s</string>
     <plurals name="routing_rule_protocols">
         <item quantity="one">Протокол: %1$s</item>
         <item quantity="few">Протоколы: %1$s</item>

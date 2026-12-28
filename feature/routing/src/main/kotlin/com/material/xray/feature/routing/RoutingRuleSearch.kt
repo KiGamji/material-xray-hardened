@@ -5,12 +5,13 @@ import com.material.xray.core.model.RoutingRule
 
 internal fun RoutingRule.matchesSearch(query: String, displayName: String = name): Boolean = routingSearchMatches(
     query,
-    sequenceOf(name, displayName, outboundTag, port.orEmpty()) + domains + ips + protocols,
+    sequenceOf(name, displayName, outboundTag, port.orEmpty(), network.orEmpty()) + domains + ips + protocols,
 )
 
 internal fun ProfileRoutingRule.matchesSearch(query: String): Boolean = routingSearchMatches(
     query,
-    sequenceOf(name, target?.tag.orEmpty(), port.orEmpty(), rawJson) + domains + ips + protocols + additionalConditionFields,
+    sequenceOf(name, target?.tag.orEmpty(), port.orEmpty(), network.orEmpty(), rawJson) +
+        domains + ips + protocols + additionalConditionFields,
 )
 
 private fun routingSearchMatches(query: String, values: Sequence<String>): Boolean {

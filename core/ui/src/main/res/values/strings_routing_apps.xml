@@ -102,15 +102,16 @@
     <string name="routing_ips_supporting_text">Comma-separated. Example: geoip:ru, 1.2.3.0/24</string>
     <string name="routing_port_label">Port</string>
     <string name="routing_port_supporting_text">Single port or range, e.g. 443 or 0-65535</string>
+    <string name="routing_network_label">Network</string>
+    <string name="routing_network_all_label">TCP &amp; UDP</string>
+    <string name="routing_network_all_description">Match both TCP and UDP connections.</string>
+    <string name="routing_network_tcp_description">Match only TCP connections.</string>
+    <string name="routing_network_udp_description">Match only UDP connections.</string>
     <string name="routing_protocols_label">Protocols</string>
     <string name="routing_protocols_empty_description">If nothing is selected, all traffic is matched.</string>
     <string name="routing_no_match_content">No match content</string>
-    <string name="routing_catch_all_warning_title">This rule matches all traffic</string>
-    <string name="routing_catch_all_warning_description">No domains, IPs, ports, or protocols are set, so this rule has no conditions left to match on. Every connection will match it, and rules listed below it will never be reached.</string>
-    <string name="routing_catch_all_effect_proxy">All traffic will be sent through the proxy.</string>
-    <string name="routing_catch_all_effect_direct">All traffic will bypass the proxy and leave your device unprotected.</string>
-    <string name="routing_catch_all_effect_block">All traffic will be blocked and you will lose connectivity.</string>
-    <string name="routing_catch_all_save_anyway">Save anyway</string>
+    <string name="routing_catch_all_warning_title">Rule has no conditions</string>
+    <string name="routing_catch_all_warning_description">Xray rejects routing rules without any domain, IP, port, network, or protocol condition. Add at least one condition, or change Default outbound in Settings to route unmatched traffic.</string>
     <string name="routing_catch_all_keep_editing">Keep editing</string>
     <plurals name="routing_rule_domains">
         <item quantity="one">Domain: %1$s</item>
@@ -129,6 +130,7 @@
         <item quantity="other">%1$s and %2$d more IPs</item>
     </plurals>
     <string name="routing_rule_port">Port: %1$s</string>
+    <string name="routing_rule_network">Network: %1$s</string>
     <plurals name="routing_rule_protocols">
         <item quantity="one">Protocol: %1$s</item>
         <item quantity="other">Protocols: %1$s</item>

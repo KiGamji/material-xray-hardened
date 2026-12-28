@@ -42,8 +42,32 @@ class ProfileRoutingInspectorTest {
         assertEquals(ProfileRoutingTarget.Outbound("direct"), routing.rules[0].target)
         assertEquals(listOf("geosite:private"), routing.rules[0].domains)
         assertEquals(ProfileRoutingTarget.Balancer("fallback"), routing.rules[1].target)
-        assertEquals(listOf("network"), routing.rules[1].additionalConditionFields)
+        assertEquals("tcp", routing.rules[1].network)
+        assertEquals(emptyList<String>(), routing.rules[1].additionalConditionFields)
         assertTrue(routing.rules[1].rawJson.contains("\"balancerTag\": \"fallback\""))
+    }
+
+    @Test
+    fun `exposes single-transport profile rules as editable while keeping tcp,udp catch-alls read-only`() {
+        val routing = ProfileRoutingInspector.inspect(
+            """
+            {
+              "routing": {
+                "rules": [
+                  {"type":"field","network":"udp","port":"443","outboundTag":"block"},
+                  {"type":"field","network":"tcp,udp","outboundTag":"direct"}
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+
+        requireNotNull(routing)
+        assertEquals(2, routing.rules.size)
+        assertEquals("udp", routing.rules[0].editableRule?.network)
+        assertEquals("443", routing.rules[0].editableRule?.port)
+        assertEquals("tcp,udp", routing.rules[1].network)
+        assertNull(routing.rules[1].editableRule)
     }
 
     @Test

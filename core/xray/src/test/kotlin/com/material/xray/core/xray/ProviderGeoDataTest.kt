@@ -138,6 +138,18 @@ class ProviderGeoDataTest {
     }
 
     @Test
+    fun `OR rule with conjunctive network is dropped instead of widening to all UDP when geodata entries are missing`() {
+        val rule = providerRule(
+            domains = listOf("geosite:provider-only"),
+            operator = RoutingRuleOperator.OR,
+        ).copy(network = "udp")
+
+        val resolution = resolve(listOf(rule), providerGeosite = null, defaultGeosite = emptySet())
+
+        assertTrue(resolution.rules.isEmpty())
+    }
+
+    @Test
     fun `rules without provider geodata are left alone`() {
         val custom = RoutingRule(id = "custom", name = "Custom", outboundTag = "block", domains = listOf("geosite:nope"))
 

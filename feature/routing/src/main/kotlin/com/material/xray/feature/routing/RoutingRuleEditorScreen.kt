@@ -52,6 +52,7 @@ import com.material.xray.core.model.RoutingPolicyControl
 import com.material.xray.core.model.RoutingRule
 import com.material.xray.core.model.RoutingRuleOperator
 import com.material.xray.core.model.XrayOutbound
+import com.material.xray.core.model.normalizeRoutingNetwork
 import com.material.xray.core.ui.R
 import com.material.xray.core.ui.components.AppAlertDialog
 import com.material.xray.core.ui.components.DropdownOption
@@ -62,7 +63,6 @@ import com.material.xray.core.ui.components.SettingsFieldSpacing
 import com.material.xray.core.ui.components.SettingsItemSpacing
 import com.material.xray.core.ui.components.TooltipIconButton
 import com.material.xray.core.ui.components.rememberPinnedTopAppBarScrollBehavior
-import com.material.xray.core.ui.text.catchAllEffectResource
 import com.material.xray.core.ui.text.descriptionResource
 import java.util.Locale
 import kotlinx.serialization.decodeFromString
@@ -97,6 +97,38 @@ private val matchModeOptions = listOf(
         value = RoutingRuleOperator.OR,
         labelResource = R.string.routing_match_any_label,
         descriptionResource = R.string.routing_match_any_description,
+    ),
+)
+
+private data class NetworkOption(
+    val value: String?,
+    val wireValue: String,
+    @param:StringRes val labelResource: Int?,
+    val literalLabel: String?,
+    @param:StringRes val descriptionResource: Int,
+)
+
+private val networkOptions = listOf(
+    NetworkOption(
+        value = null,
+        wireValue = "",
+        labelResource = R.string.routing_network_all_label,
+        literalLabel = null,
+        descriptionResource = R.string.routing_network_all_description,
+    ),
+    NetworkOption(
+        value = "tcp",
+        wireValue = "tcp",
+        labelResource = null,
+        literalLabel = "TCP",
+        descriptionResource = R.string.routing_network_tcp_description,
+    ),
+    NetworkOption(
+        value = "udp",
+        wireValue = "udp",
+        labelResource = null,
+        literalLabel = "UDP",
+        descriptionResource = R.string.routing_network_udp_description,
     ),
 )
 
@@ -141,18 +173,22 @@ fun RoutingRuleEditorScreen(
     val domains = rememberSaveable(rule.id, saver = TextFieldState.Saver) { TextFieldState(rule.domains.joinToString(", ")) }
     val ips = rememberSaveable(rule.id, saver = TextFieldState.Saver) { TextFieldState(rule.ips.joinToString(", ")) }
     val port = rememberSaveable(rule.id, saver = TextFieldState.Saver) { TextFieldState(rule.port.orEmpty()) }
-    var selectedOutbound by rememberSaveable(rule.id) { mutableStateOf(rule.outboundTag) }
+    var selectedOutbound by rememberSaveable(rule.id) { mutableStateOf(XrayOutbound.fromTag(rule.outboundTag).tag) }
     var selectedOperator by rememberSaveable(rule.id) { mutableStateOf(rule.operator) }
+    var selectedNetwork by rememberSaveable(rule.id) { mutableStateOf(normalizeRoutingNetwork(rule.network).orEmpty()) }
     var selectedProtocols by rememberSaveable(rule.id) { mutableStateOf(rule.protocols.toSet()) }
-    var pendingCatchAllRule by rememberSaveable(rule.id, stateSaver = routingRuleSaver) {
-        mutableStateOf<RoutingRule?>(null)
-    }
+    var showEmptyRuleDialog by rememberSaveable(rule.id) { mutableStateOf(false) }
     val availableProtocolOptions = remember(rule.protocols) { (protocolOptions + rule.protocols).distinct() }
     val outboundOption = remember(selectedOutbound) { XrayOutbound.fromTag(selectedOutbound) }
     val matchModeOption = remember(selectedOperator) { matchModeOptions.first { it.value == selectedOperator } }
+    val networkOption = remember(selectedNetwork) {
+        networkOptions.firstOrNull { it.wireValue == selectedNetwork } ?: networkOptions.first()
+    }
     val outboundDescription = stringResource(outboundOption.descriptionResource)
     val matchModeLabel = stringResource(matchModeOption.labelResource)
     val matchModeDescription = stringResource(matchModeOption.descriptionResource)
+    val networkLabel = networkOption.labelResource?.let { stringResource(it) } ?: networkOption.literalLabel.orEmpty()
+    val networkDescription = stringResource(networkOption.descriptionResource)
     val outboundOptions = XrayOutbound.entries.map { option ->
         DropdownOption(
             value = option.tag,
@@ -167,13 +203,21 @@ fun RoutingRuleEditorScreen(
             description = stringResource(option.descriptionResource),
         )
     }
+    val localizedNetworkOptions = networkOptions.map { option ->
+        DropdownOption(
+            value = option.wireValue,
+            label = option.labelResource?.let { stringResource(it) } ?: option.literalLabel.orEmpty(),
+            description = stringResource(option.descriptionResource),
+        )
+    }
 
     fun editedRule(): RoutingRule = rule.copy(
         name = name.text.toString().trim().ifEmpty { rule.name },
         outboundTag = selectedOutbound,
-        domains = splitCsv(domains.text.toString()),
-        ips = splitCsv(ips.text.toString()),
+        domains = splitRoutingEntries(domains.text.toString()),
+        ips = splitRoutingEntries(ips.text.toString()),
         port = port.text.toString().trim().ifEmpty { null },
+        network = normalizeRoutingNetwork(selectedNetwork),
         protocols = availableProtocolOptions.filter { it in selectedProtocols },
         operator = selectedOperator,
     )
@@ -202,7 +246,7 @@ fun RoutingRuleEditorScreen(
                         onClick = {
                             val edited = editedRule()
                             if (edited.matchesAllTraffic()) {
-                                pendingCatchAllRule = edited
+                                showEmptyRuleDialog = true
                             } else if (editableRule.providerSourced &&
                                 routingPolicyControl == RoutingPolicyControl.SubscriptionProvider
                             ) {
@@ -275,72 +319,25 @@ fun RoutingRuleEditorScreen(
                 lineLimits = TextFieldLineLimits.SingleLine,
                 modifier = Modifier.fillMaxWidth(),
             )
+            ReadOnlyDropdownField(
+                label = stringResource(R.string.routing_network_label),
+                selectedText = networkLabel,
+                supportingText = networkDescription,
+                options = localizedNetworkOptions,
+                onSelect = { selectedNetwork = it },
+            )
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 16.dp - SettingsFieldSpacing),
-            ) {
-                HorizontalDivider()
-                Spacer(Modifier.height(12.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = stringResource(R.string.routing_protocols_label),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    Text(
-                        text = stringResource(R.string.routing_protocols_empty_description),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.height(SettingsFieldSpacing))
-                Column(verticalArrangement = Arrangement.spacedBy(SettingsItemSpacing)) {
-                    availableProtocolOptions.forEach { protocol ->
-                        val checked = protocol in selectedProtocols
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = MaterialTheme.shapes.small,
-                            color = if (checked) {
-                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerLow
-                            },
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .toggleable(
-                                        value = checked,
-                                        onValueChange = { enabled ->
-                                            selectedProtocols = if (enabled) {
-                                                selectedProtocols + protocol
-                                            } else {
-                                                selectedProtocols - protocol
-                                            }
-                                        },
-                                    )
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Checkbox(
-                                    checked = checked,
-                                    onCheckedChange = null,
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = protocol.uppercase(Locale.ROOT),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
-                            }
-                        }
+            ProtocolSelectionSection(
+                availableProtocolOptions = availableProtocolOptions,
+                selectedProtocols = selectedProtocols,
+                onProtocolToggle = { protocol, enabled ->
+                    selectedProtocols = if (enabled) {
+                        selectedProtocols + protocol
+                    } else {
+                        selectedProtocols - protocol
                     }
-                }
-            }
+                },
+            )
             editableRule.rawJson?.let { rawJson ->
                 Column(
                     modifier = Modifier
@@ -361,21 +358,8 @@ fun RoutingRuleEditorScreen(
         }
     }
 
-    pendingCatchAllRule?.let { candidate ->
-        CatchAllRuleWarningDialog(
-            outbound = XrayOutbound.fromTag(candidate.outboundTag),
-            onKeepEditing = { pendingCatchAllRule = null },
-            onSaveAnyway = {
-                pendingCatchAllRule = null
-                if (editableRule.providerSourced &&
-                    routingPolicyControl == RoutingPolicyControl.SubscriptionProvider
-                ) {
-                    pendingProviderRule = candidate
-                } else {
-                    saveRule(candidate)
-                }
-            },
-        )
+    if (showEmptyRuleDialog) {
+        EmptyRuleDialog(onKeepEditing = { showEmptyRuleDialog = false })
     }
 
     if (pendingProviderRule != null) {
@@ -388,30 +372,81 @@ fun RoutingRuleEditorScreen(
 }
 
 @Composable
-private fun CatchAllRuleWarningDialog(
-    outbound: XrayOutbound,
-    onKeepEditing: () -> Unit,
-    onSaveAnyway: () -> Unit,
+private fun ProtocolSelectionSection(
+    availableProtocolOptions: List<String>,
+    selectedProtocols: Set<String>,
+    onProtocolToggle: (String, Boolean) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 16.dp - SettingsFieldSpacing),
+    ) {
+        HorizontalDivider()
+        Spacer(Modifier.height(12.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = stringResource(R.string.routing_protocols_label),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = stringResource(R.string.routing_protocols_empty_description),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.height(SettingsFieldSpacing))
+        Column(verticalArrangement = Arrangement.spacedBy(SettingsItemSpacing)) {
+            availableProtocolOptions.forEach { protocol ->
+                val checked = protocol in selectedProtocols
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.small,
+                    color = if (checked) {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerLow
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .toggleable(
+                                value = checked,
+                                onValueChange = { enabled -> onProtocolToggle(protocol, enabled) },
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = null,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = protocol.uppercase(Locale.ROOT),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyRuleDialog(onKeepEditing: () -> Unit) {
     AppAlertDialog(
         onDismissRequest = onKeepEditing,
         icon = { Icon(Icons.Default.Warning, contentDescription = null) },
         title = { Text(stringResource(R.string.routing_catch_all_warning_title)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(R.string.routing_catch_all_warning_description))
-                Text(
-                    text = stringResource(outbound.catchAllEffectResource),
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        },
+        text = { Text(stringResource(R.string.routing_catch_all_warning_description)) },
         confirmButton = {
-            TextButton(onClick = onSaveAnyway) {
-                Text(stringResource(R.string.routing_catch_all_save_anyway))
-            }
-        },
-        dismissButton = {
             TextButton(onClick = onKeepEditing) {
                 Text(stringResource(R.string.routing_catch_all_keep_editing))
             }
@@ -419,4 +454,59 @@ private fun CatchAllRuleWarningDialog(
     )
 }
 
-private fun splitCsv(value: String): List<String> = value.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+internal fun splitRoutingEntries(value: String): List<String> = buildList {
+    for (line in value.lines()) {
+        var start = 0
+        var index = 0
+        var escaped = false
+        var inCharClass = false
+        var charClassContentStart = -1
+        var braceDepth = 0
+        while (index < line.length) {
+            val ch = line[index]
+            when {
+                escaped -> escaped = false
+
+                ch == '\\' -> escaped = true
+
+                inCharClass -> if (ch == ']' && index > charClassContentStart) {
+                    inCharClass = false
+                }
+
+                ch == '[' && hasUnescapedCharClassClose(line, index + 1) -> {
+                    inCharClass = true
+                    charClassContentStart = if (index + 1 < line.length && line[index + 1] == '^') index + 2 else index + 1
+                }
+
+                ch == '{' && (braceDepth > 0 || hasUnescapedClose(line, index + 1, '}')) -> braceDepth++
+
+                ch == '}' && braceDepth > 0 -> braceDepth--
+
+                ch == ',' && braceDepth == 0 -> {
+                    line.substring(start, index).trim().takeIf(String::isNotEmpty)?.let(::add)
+                    start = index + 1
+                }
+            }
+            index++
+        }
+        line.substring(start).trim().takeIf(String::isNotEmpty)?.let(::add)
+    }
+}
+
+private fun hasUnescapedCharClassClose(line: String, fromIndex: Int): Boolean {
+    val contentStart = if (fromIndex < line.length && line[fromIndex] == '^') fromIndex + 1 else fromIndex
+    return hasUnescapedClose(line, contentStart + 1, ']')
+}
+
+private fun hasUnescapedClose(line: String, fromIndex: Int, closeChar: Char): Boolean {
+    var escaped = false
+    for (index in fromIndex until line.length) {
+        val ch = line[index]
+        when {
+            escaped -> escaped = false
+            ch == '\\' -> escaped = true
+            ch == closeChar -> return true
+        }
+    }
+    return false
+}

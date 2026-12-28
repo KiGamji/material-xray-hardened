@@ -52,6 +52,7 @@ data class RoutingRuleViewerRequest(
     val domains: List<String>,
     val ips: List<String>,
     val port: String?,
+    val network: String? = null,
     val protocols: List<String>,
     val targetKind: RoutingRuleViewerTargetKind?,
     val targetTag: String?,
@@ -163,13 +164,21 @@ private fun fullRuleContentText(request: RoutingRuleViewerRequest): String {
     val portText = request.port?.takeIf(String::isNotBlank)?.let {
         stringResource(R.string.routing_rule_port, it)
     }
+    val networkText = request.network?.takeIf(String::isNotBlank)?.let {
+        stringResource(R.string.routing_rule_network, formatRoutingNetworkLabel(it))
+    }
     val protocolText = protocols.takeIf(List<String>::isNotEmpty)?.let {
         pluralStringResource(R.plurals.routing_rule_protocols, it.size, it.joinToString(", "))
     }
-    return listOfNotNull(domainText, ipText, portText, protocolText)
+    return listOfNotNull(domainText, ipText, portText, networkText, protocolText)
         .joinToString("\n")
         .ifBlank { stringResource(R.string.routing_no_match_content) }
 }
+
+internal fun formatRoutingNetworkLabel(network: String): String = network
+    .split(',')
+    .mapNotNull { token -> token.trim().takeIf(String::isNotEmpty)?.uppercase() }
+    .joinToString(", ")
 
 @Composable
 internal fun HighlightedJson(rawJson: String) {

@@ -43,30 +43,53 @@ class RoutingRuleTest {
         assertFalse(rule(domains = listOf("domain:ru")).matchesAllTraffic())
         assertFalse(rule(ips = listOf("geoip:ru")).matchesAllTraffic())
         assertFalse(rule(port = "443").matchesAllTraffic())
+        assertFalse(rule().copy(network = "udp").matchesAllTraffic())
+        assertTrue(rule().copy(network = "tcp,udp").matchesAllTraffic())
         assertFalse(rule(protocols = listOf("tls")).matchesAllTraffic())
     }
 
     @Test
-    fun presetRulesFollowRequestedOrderAndNeverMatchAllTraffic() {
+    fun networkScopesOrRuleClausesWithoutEmittingGlobalTransportCatchAll() {
+        val orUdpRule = RoutingRule(
+            id = "udp-domains-or-port",
+            name = "UDP domains or port",
+            outboundTag = "block",
+            domains = listOf("domain:example.com"),
+            port = "443",
+            network = "UDP",
+            operator = RoutingRuleOperator.OR,
+        )
+
+        val emitted = orUdpRule.toXrayRules()
+        assertEquals(2, emitted.size)
+        assertTrue(emitted.all { it["network"].toString() == "\"udp\"" })
+        assertTrue(emitted[0].containsKey("domain"))
+        assertTrue(emitted[1].containsKey("port"))
+        assertFalse(orUdpRule.isEquivalentTo(orUdpRule.copy(network = "tcp")))
+        assertTrue(orUdpRule.copy(network = "tcp,udp").isEquivalentTo(orUdpRule.copy(network = null)))
+    }
+
+    @Test
+    fun presetRulesPlaceBlockingRulesAboveRegionalBypassAndNeverMatchAllTraffic() {
         RoutingRulePreset.entries.forEach { preset ->
             val rules = RoutingRuleCatalog.rulesFor(preset)
             assertEquals(3, rules.size)
             rules.forEach { rule ->
                 assertFalse("${preset.id}:${rule.id}", rule.matchesAllTraffic())
             }
-            assertEquals("direct", rules[0].outboundTag)
-            assertEquals(RoutingRuleOperator.OR, rules[0].operator)
+            assertEquals(RoutingRuleCatalog.RULE_ID_BLOCK_QUIC, rules[0].id)
+            assertEquals("block", rules[0].outboundTag)
+            assertEquals(listOf("quic"), rules[0].protocols)
             assertTrue(rules[0].enabled)
 
-            assertEquals(RoutingRuleCatalog.RULE_ID_BLOCK_QUIC, rules[1].id)
+            assertEquals(RoutingRuleCatalog.RULE_ID_BLOCK_ADS, rules[1].id)
             assertEquals("block", rules[1].outboundTag)
-            assertEquals(listOf("quic"), rules[1].protocols)
-            assertTrue(rules[1].enabled)
+            assertEquals(listOf("geosite:category-ads-all"), rules[1].domains)
+            assertFalse(rules[1].enabled)
 
-            assertEquals(RoutingRuleCatalog.RULE_ID_BLOCK_ADS, rules[2].id)
-            assertEquals("block", rules[2].outboundTag)
-            assertEquals(listOf("geosite:category-ads-all"), rules[2].domains)
-            assertFalse(rules[2].enabled)
+            assertEquals("direct", rules[2].outboundTag)
+            assertEquals(RoutingRuleOperator.OR, rules[2].operator)
+            assertTrue(rules[2].enabled)
         }
     }
 
@@ -90,7 +113,7 @@ class RoutingRuleTest {
         )
         assertTrue(quicAnd.isEquivalentTo(quicManualOr))
 
-        val ruPreset = RoutingRuleCatalog.rulesFor(RoutingRulePreset.Russia).first()
+        val ruPreset = RoutingRuleCatalog.rulesFor(RoutingRulePreset.Russia).last()
         val ruReordered = ruPreset.copy(
             id = "custom-ru",
             name = "RU direct",
@@ -120,7 +143,7 @@ class RoutingRuleTest {
             existing = emptyList(),
             candidates = RoutingRuleCatalog.rulesFor(RoutingRulePreset.Russia),
         )
-        assertEquals(listOf("ru-direct", "block-quic", "block-ads"), afterRussia.map(RoutingRule::id))
+        assertEquals(listOf("block-quic", "block-ads", "ru-direct"), afterRussia.map(RoutingRule::id))
 
         val renamedAndToggled = afterRussia.map { rule ->
             if (rule.id == "block-quic") rule.copy(name = "No QUIC", enabled = false) else rule
@@ -129,7 +152,7 @@ class RoutingRuleTest {
             existing = renamedAndToggled,
             candidates = RoutingRuleCatalog.rulesFor(RoutingRulePreset.China),
         )
-        assertEquals(listOf("ru-direct", "block-quic", "block-ads", "cn-direct"), afterChina.map(RoutingRule::id))
+        assertEquals(listOf("block-quic", "block-ads", "ru-direct", "cn-direct"), afterChina.map(RoutingRule::id))
         assertFalse(afterChina.first { it.id == "block-quic" }.enabled)
 
         // If an existing rule shares a preset id but was edited into a different rule, appending must allocate a fresh id.
@@ -141,7 +164,7 @@ class RoutingRuleTest {
             candidates = RoutingRuleCatalog.rulesFor(RoutingRulePreset.Iran),
         )
         assertEquals(
-            listOf("ru-direct", "block-quic", "block-ads", "cn-direct", "ir-direct", "block-ads-2"),
+            listOf("block-quic", "block-ads", "ru-direct", "cn-direct", "block-ads-2", "ir-direct"),
             afterIran.map(RoutingRule::id),
         )
         assertEquals(afterIran.size, afterIran.map(RoutingRule::id).distinct().size)
