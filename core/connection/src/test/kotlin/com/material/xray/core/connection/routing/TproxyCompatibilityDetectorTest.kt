@@ -283,6 +283,38 @@ class TproxyCompatibilityDetectorTest {
                 allowOwnedAtMaxPriority = true,
             ),
         )
+
+        val cleanWithActiveOwnedRootTun = """
+            0: from all lookup local
+            9980: from all iif lo uidrange 10180-10180 lookup 103
+            9981: from all fwmark 0x10000000/0x10000000 lookup 102
+            9983: from all fwmark 0x10000000/0x10000000 lookup 100
+            9984: from all iif lo uidrange 10000-99999 lookup 102
+            9985: from all iif lo uidrange 10190-10190 lookup 110
+            9990: from all iif lo uidrange 10000-99999 lookup 100
+        """.trimIndent()
+        assertFalse(
+            hasConflictingHighPriorityPolicyRules(
+                output = cleanWithActiveOwnedRootTun,
+                value = TproxyCompatibilityDetector.MARK_PREFIX,
+                mask = TproxyCompatibilityDetector.MARK_MASK,
+                maxPriority = TproxyManager.RULE_PRIORITY,
+                allowOwnedAtMaxPriority = true,
+                allowOwnedTunRules = true,
+                allowOwnedTunTetherRules = true,
+            ),
+        )
+        assertTrue(
+            hasConflictingHighPriorityPolicyRules(
+                output = cleanWithActiveOwnedRootTun,
+                value = TproxyCompatibilityDetector.MARK_PREFIX,
+                mask = TproxyCompatibilityDetector.MARK_MASK,
+                maxPriority = TproxyManager.RULE_PRIORITY,
+                allowOwnedAtMaxPriority = true,
+                allowOwnedTunRules = false,
+                allowOwnedTunTetherRules = false,
+            ),
+        )
     }
 
     @Test

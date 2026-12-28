@@ -991,6 +991,20 @@ class XrayService(
                 preserveTproxyGuard = connectionManager.hasTransitionGuard,
             )
         ) {
+            val stillAlive = withContext(ioDispatcher) {
+                val pid = stateFile.read()?.xrayPid
+                pid != null && pid > 0 && connectionManager.isRestorableRootProcessAlive(pid)
+            }
+            if (stillAlive) {
+                connectionManager.clearFailedTransitionGuard()
+            } else {
+                handleExhaustedOutcome(
+                    ConnectionFailure(
+                        message = "Could not stop the active runtime cleanly during restart",
+                        retryable = true,
+                    ),
+                )
+            }
             return false
         }
         // Rootless restarts keep the old tunnel until the new one is established: Android moves the
@@ -1250,6 +1264,8 @@ class XrayService(
                         preserveKillSwitch = false,
                     )
                 ) {
+                    connectionManager.clearFailedTransitionGuard()
+                    scheduleAlwaysOnRetry()
                     return
                 }
             }
@@ -1848,7 +1864,7 @@ class XrayService(
             cleaned
         }
         if (!deCleaned) {
-            failRuntimeRestore("Could not clean the Direct Boot root runtime after unlock")
+            failRecoverableRuntimeRestore("Could not clean the Direct Boot root runtime after unlock")
             return false
         }
         return reconnectMissingRuntime(wasRunning = true) ?: run {
@@ -1936,28 +1952,40 @@ class XrayService(
                 "TUN"
             }
             logBuffer.append(LogSource.APP, "Cleaning incomplete $backendLabel runtime before reconnecting")
+            primeRecoveredRootSession()
             var preserveGuard = false
             if (staleState.canGuardBeforeCleanup()) {
                 if (!connectionManager.prepareSeamlessReconnect()) {
-                    failRuntimeRestore("Could not take over the recorded $backendLabel runtime")
+                    failRecoverableRuntimeRestore("Could not take over the recorded $backendLabel runtime")
                     return false
                 }
                 preserveGuard = connectionManager.hasTransitionGuard
             }
             if (!connectionManager.ensureCleanRootRuntime(preserveTproxyGuard = preserveGuard)) {
-                failRuntimeRestore("Could not clean the recorded $backendLabel runtime")
+                failRecoverableRuntimeRestore("Could not clean the recorded $backendLabel runtime")
                 return false
             }
             reconnectMissingRuntime(wasRunning = true)?.let { return it }
             connectionManager.clearFailedTransitionGuard()
         } else if (shouldCleanRecordedRootRuntime(staleState, connectIfMissing)) {
             logBuffer.append(LogSource.APP, "Cleaning incompatible recorded root runtime before reconnecting")
+            if (connectIfMissing && staleState != null) {
+                primeRecoveredRootSession()
+            }
             if (!connectionManager.ensureCleanRootRuntime()) {
-                failRuntimeRestore("Could not clean the recorded root runtime")
+                failRecoverableRuntimeRestore("Could not clean the recorded root runtime")
                 return false
             }
         }
         return if (connectIfMissing) reconnectMissingRuntime(wasRunning = staleState != null) else null
+    }
+
+    private suspend fun primeRecoveredRootSession() {
+        if (currentUseRootService() && currentDeviceTunnel() && !isRunningAlwaysOnVpn()) {
+            rootSessionWanted = true
+            rootSessionEstablished = true
+            connectionManager.setKeepKillSwitchArmed(true)
+        }
     }
 
     private suspend fun reconnectMissingRuntime(wasRunning: Boolean): Boolean? {
@@ -1972,10 +2000,9 @@ class XrayService(
         return connectWithCurrentSettings(config) != ConnectionAttemptOutcome.Failed
     }
 
-    private fun failRuntimeRestore(message: String) {
+    private suspend fun failRecoverableRuntimeRestore(message: String) {
         logBuffer.append(LogSource.APP, message)
-        connectionStateCoordinator.markError(message)
-        updateNotification()
+        handleExhaustedOutcome(ConnectionFailure(message = message, retryable = true))
     }
 
     private suspend fun detectRestorableRunningConnection(): ConnectionState.Connected? = withContext(ioDispatcher) {

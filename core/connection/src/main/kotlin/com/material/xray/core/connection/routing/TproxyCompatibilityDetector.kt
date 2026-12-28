@@ -120,19 +120,33 @@ class TproxyCompatibilityDetector(
                 collision.error.takeIf { it.isNotBlank() },
             )
         }
-        val rules = shell.execute("ip rule show; ip -6 rule show")
+        val rules = shell.execute(
+            "ip rule show; ip -6 rule show; " +
+                "if $IPTABLES -t mangle -C OUTPUT -j ${TunFirewallRules.SYSTEM_DNS_MANGLE_CHAIN} 2>/dev/null; " +
+                "then echo $OWNED_TUN_ACTIVE_MARKER; fi; " +
+                "if $IPTABLES -t mangle -C PREROUTING -j ${TunManager.TETHER_PREROUTING_CHAIN} 2>/dev/null; " +
+                "then echo $OWNED_TUN_TETHER_MARKER; fi",
+        )
         if (!rules.isSuccess) {
             return TproxyCompatibility.Unsupported(
                 TproxyCompatibility.Reason.PolicyRoutingUnavailable,
                 rules.error.takeIf { it.isNotBlank() },
             )
         }
+        val lines = rules.output.lines()
+        val ownedTunActive = OWNED_TUN_ACTIVE_MARKER in lines
+        val ownedTunTetherActive = OWNED_TUN_TETHER_MARKER in lines
+        val ruleOutput = lines
+            .filterNot { it == OWNED_TUN_ACTIVE_MARKER || it == OWNED_TUN_TETHER_MARKER }
+            .joinToString("\n")
         val unownedConflict = hasConflictingHighPriorityPolicyRules(
-            output = rules.output,
+            output = ruleOutput,
             value = MARK_PREFIX,
             mask = MARK_MASK,
             maxPriority = TproxyManager.RULE_PRIORITY,
             allowOwnedAtMaxPriority = true,
+            allowOwnedTunRules = ownedTunActive,
+            allowOwnedTunTetherRules = ownedTunTetherActive,
         )
         if (unownedConflict) {
             return TproxyCompatibility.Unsupported(TproxyCompatibility.Reason.MarkNamespaceConflict)
@@ -200,27 +214,32 @@ class TproxyCompatibilityDetector(
         private const val PROBE_TIMEOUT_MS = 15_000L
         private const val MARK_CONFLICT_EXIT_CODE = 42
         private const val CHECKPOINT_PREFIX = "at="
+        private const val OWNED_TUN_ACTIVE_MARKER = "__MXRAY_TUN_ACTIVE__"
+        private const val OWNED_TUN_TETHER_MARKER = "__MXRAY_TUN_TETHER__"
         private val CHECKPOINTS = setOf("gid", "conflict", "chains", "route", "hooks", "listeners", "ipv6", "cleanup")
 
         fun markCollisionCommand(appUid: Int): String {
             require(appUid > 0)
             val outputChain = "MXO${appUid.toString(16)}"
             val tetherChain = TunManager.TETHER_PREROUTING_CHAIN
+            val tunDnsChain = TunFirewallRules.SYSTEM_DNS_MANGLE_CHAIN
             val prefix = "0x${MARK_PREFIX.toString(16)}"
             val mask = "0x${MARK_MASK.toString(16)}"
             return "newline='\n'; " +
                 "rules=\$( { ip rule show || exit 1; ip -6 rule show || true; } 2>/dev/null ) || exit 1; " +
-                "need_tproxy=0; need_tether=0; set -f; old_ifs=\$IFS; IFS=\$newline; " +
+                "need_tproxy=0; need_tether=0; need_tun_guard=0; set -f; old_ifs=\$IFS; IFS=\$newline; " +
                 "for line in \$rules; do case \"\$line\" in *'fwmark $prefix/$mask'*) " +
                 "prio=\${line%%:*}; prio=\${prio#\"\${prio%%[! \t]*}\"}; " +
                 "case \"\$prio\" in " +
                 "${TproxyManager.RULE_PRIORITY}) need_tproxy=1;; " +
                 "${TunManager.TETHER_RULE_PRIORITY}) need_tether=1;; " +
+                "${TunManager.GUARD_FWMARK_PRIORITY}) need_tun_guard=1;; " +
                 "*) IFS=\$old_ifs; set +f; exit $MARK_CONFLICT_EXIT_CODE;; " +
                 "esac;; esac; done; " +
                 "IFS=\$old_ifs; set +f; " +
                 "[ \"\$need_tproxy\" = 0 ] || $IPTABLES -t mangle -C OUTPUT -j $outputChain 2>/dev/null || exit $MARK_CONFLICT_EXIT_CODE; " +
                 "[ \"\$need_tether\" = 0 ] || $IPTABLES -t mangle -C PREROUTING -j $tetherChain 2>/dev/null || exit $MARK_CONFLICT_EXIT_CODE; " +
+                "[ \"\$need_tun_guard\" = 0 ] || $IPTABLES -t mangle -C OUTPUT -j $tunDnsChain 2>/dev/null || exit $MARK_CONFLICT_EXIT_CODE; " +
                 "true"
         }
 
@@ -556,17 +575,34 @@ internal fun hasConflictingHighPriorityPolicyRules(
     mask: Int,
     maxPriority: Int,
     allowOwnedAtMaxPriority: Boolean = false,
+    allowOwnedTunRules: Boolean = false,
+    allowOwnedTunTetherRules: Boolean = false,
 ): Boolean {
     val target = FwmarkRule(maxPriority, value.toUInt(), mask.toUInt())
     return output.lineSequence().any { rawLine ->
-        isConflictingHighPriorityRuleLine(rawLine.trim(), target, allowOwnedAtMaxPriority)
+        isConflictingHighPriorityRuleLine(
+            line = rawLine.trim(),
+            target = target,
+            allowOwnedAtMaxPriority = allowOwnedAtMaxPriority,
+            allowOwnedTunRules = allowOwnedTunRules,
+            allowOwnedTunTetherRules = allowOwnedTunTetherRules,
+        )
     }
 }
+
+private val OWNED_TUN_UID_RULE_PRIORITIES = setOf(
+    TunManager.BLOCK_UID_RULE_PRIORITY,
+    TunManager.UPDATE_GUARD_PRIORITY,
+    TunManager.APP_UID_RULE_PRIORITY,
+    TunManager.DEFAULT_UID_RULE_PRIORITY,
+)
 
 private fun isConflictingHighPriorityRuleLine(
     line: String,
     target: FwmarkRule,
     allowOwnedAtMaxPriority: Boolean,
+    allowOwnedTunRules: Boolean,
+    allowOwnedTunTetherRules: Boolean,
 ): Boolean {
     val priority = line.substringBefore(':').trim().toIntOrNull() ?: return false
     if (priority !in 1..target.priority) return false
@@ -574,11 +610,25 @@ private fun isConflictingHighPriorityRuleLine(
         return false
     }
     val encoded = FWMARK_RULE_PATTERN.find(line)
-        ?: return !(allowOwnedAtMaxPriority && priority == target.priority && "iif lo uidrange " in line)
+    if (encoded == null) {
+        val isOwnedUidRule = "iif lo uidrange " in line &&
+            (
+                (allowOwnedAtMaxPriority && priority == target.priority) ||
+                    (allowOwnedTunRules && priority in OWNED_TUN_UID_RULE_PRIORITIES)
+                )
+        return !isOwnedUidRule
+    }
     val negated = encoded.groupValues[1].isNotEmpty()
     val ruleValue = encoded.groupValues[2].parseUInt() ?: return true
     val ruleMask = encoded.groupValues[3].takeIf(String::isNotEmpty)?.parseUInt() ?: UInt.MAX_VALUE
-    return isConflictingFwmarkPredicate(FwmarkRule(priority, ruleValue, ruleMask), negated, target, allowOwnedAtMaxPriority)
+    return isConflictingFwmarkPredicate(
+        rule = FwmarkRule(priority, ruleValue, ruleMask),
+        negated = negated,
+        target = target,
+        allowOwnedAtMaxPriority = allowOwnedAtMaxPriority,
+        allowOwnedTunRules = allowOwnedTunRules,
+        allowOwnedTunTetherRules = allowOwnedTunTetherRules,
+    )
 }
 
 private fun isConflictingFwmarkPredicate(
@@ -586,14 +636,18 @@ private fun isConflictingFwmarkPredicate(
     negated: Boolean,
     target: FwmarkRule,
     allowOwnedAtMaxPriority: Boolean,
+    allowOwnedTunRules: Boolean,
+    allowOwnedTunTetherRules: Boolean,
 ): Boolean {
     if (negated) {
         val alwaysExcluded = (rule.mask and target.mask) == rule.mask && ((target.value xor rule.value) and rule.mask) == 0u
         return !alwaysExcluded
     }
     if (isOtherVpnMirrorRule(rule)) return false
-    val isOwnedTargetRule = rule.priority == target.priority && rule.value == target.value && rule.mask == target.mask
-    if (allowOwnedAtMaxPriority && isOwnedTargetRule) return false
+    val matchesTargetMark = rule.value == target.value && rule.mask == target.mask
+    if (allowOwnedAtMaxPriority && rule.priority == target.priority && matchesTargetMark) return false
+    if (allowOwnedTunRules && rule.priority == TunManager.GUARD_FWMARK_PRIORITY && matchesTargetMark) return false
+    if (allowOwnedTunTetherRules && rule.priority == TunManager.TETHER_RULE_PRIORITY && matchesTargetMark) return false
     return ((target.value xor rule.value) and target.mask and rule.mask) == 0u
 }
 

@@ -181,7 +181,7 @@ class OtherVpnRoutingTest {
 
         assertTrue(command.contains("rule del fwmark 0x10000000/0x10020000 pref 9980\$newline"))
         assertTrue(command.contains("ip -6 -force -batch -"))
-        assertTrue(command.contains("case \"\$rules\" in *'fwmark 0x10000000/0x10020000'*) false;; esac"))
+        assertTrue(command.contains("\"9980:\"*'fwmark 0x10000000/0x10020000'*) matched=1"))
     }
 
     @Test

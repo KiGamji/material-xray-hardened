@@ -992,19 +992,27 @@ class TproxyManager internal constructor(
                 listOf(names.guard, names.guard + "I").takeUnless { preserveGuard }.orEmpty()
             val absentChains = FirewallCommands.absentChains(ownedChains)
             // Matched with case rather than piped through grep: printf and grep are separate
-            // executables on Android, and this check runs on every disconnect.
+            // executables on Android, and this check runs on every disconnect. Match only TPROXY's
+            // own rule priorities: Root TUN tethering and its seamless-reconnect transition guard
+            // share mark 0x10000000/0x10000000 at priorities 9983 and 9981, which stay installed
+            // across CleanupManager when preserveTransitionGuard is true.
+            val mirrorPriority = OTHER_VPN_RULE_PRIORITY
             val routingAbsent = buildList {
                 for (ipCommand in listOf("ip", "ip -6")) {
                     add("rules=\$($ipCommand rule show) || false")
-                    add("case \"\$rules\" in *'fwmark $prefix/$mask'*) false;; esac")
-                    add("case \"\$rules\" in *'fwmark $mirrorSelector'*) false;; esac")
-                    if (ipCommand == "ip -6") {
-                        add(
-                            "set -f; old_ifs=\$IFS; IFS=\$newline; matched=; " +
-                                "for line in \$rules; do case \"\$line\" in \"$priority:\"*'iif lo uidrange '*) matched=1; break;; esac; done; " +
-                                "IFS=\$old_ifs; set +f; [ -z \"\$matched\" ]",
-                        )
+                    val ipv6UidCheck = if (ipCommand == "ip -6") {
+                        "\"$priority:\"*'iif lo uidrange '*) matched=1; break;; "
+                    } else {
+                        ""
                     }
+                    add(
+                        "set -f; old_ifs=\$IFS; IFS=\$newline; matched=; " +
+                            "for line in \$rules; do case \"\$line\" in " +
+                            "\"$priority:\"*'fwmark $prefix/$mask'*|" +
+                            "\"$mirrorPriority:\"*'fwmark $mirrorSelector'*) matched=1; break;; " +
+                            ipv6UidCheck +
+                            "esac; done; IFS=\$old_ifs; set +f; [ -z \"\$matched\" ]",
+                    )
                     table?.let { routeTable ->
                         add("routes=\$(${showOptionalRouteTableCommand(ipCommand, routeTable)}) || false")
                         add("[ -z \"\$routes\" ]")

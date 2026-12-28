@@ -94,7 +94,13 @@ class CleanupManager(
             )
             add(CleanupStage("TUN routing", command))
         }
-        val tproxyCommand = TproxyManager.cleanupCommand(state?.tproxy ?: state?.transitionGuard, appUid, preserveTproxyGuard)
+        val preserveActiveTproxyGuard = preserveTproxyGuard &&
+            (state == null || state.rootConnectionBackend == RootConnectionBackend.Tproxy || state.transitionGuard != null)
+        val tproxyCommand = TproxyManager.cleanupCommand(
+            state?.tproxy ?: state?.transitionGuard,
+            appUid,
+            preserveActiveTproxyGuard,
+        )
         add(CleanupStage("TPROXY routing", tproxyCommand))
         if (!preserveKillSwitch) {
             add(CleanupStage("kill switch", RootKillSwitch.cleanupCommand()))

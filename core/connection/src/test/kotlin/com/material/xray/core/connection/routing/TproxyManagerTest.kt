@@ -1092,6 +1092,31 @@ class TproxyManagerTest {
     }
 
     @Test
+    fun `cleanup ignores Root TUN transition guard and tether fwmark rules at non-TPROXY priorities`() {
+        val command = TproxyManager.cleanupCommand(null, APP_UID, preserveGuard = true)
+        val stubs = """
+            iptables() { return 0; }
+            ip6tables() { return 0; }
+            ip() {
+                case "${'$'}*" in
+                    'rule show'|'-6 rule show')
+                        printf '9981:\tfrom all fwmark 0x10000000/0x10000000 lookup 102\n'
+                        printf '9983:\tfrom all fwmark 0x10000000/0x10000000 lookup 100\n'
+                        ;;
+                    *' del '*|*' -batch '*)
+                        echo unexpected_mutation
+                        return 1
+                        ;;
+                esac
+            }
+        """.trimIndent()
+        val process = shProcess("$stubs\n$command").start()
+
+        assertEquals(0, process.waitFor())
+        assertEquals("", process.inputStream.bufferedReader().readText().trim())
+    }
+
+    @Test
     fun `enabled IPv6 uses transparent proxying rather than rejection`() {
         val command = TproxyManager.activationCommand(plan(allowIpv6 = true), APP_UID)
 
