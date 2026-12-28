@@ -2147,6 +2147,10 @@ private fun SubscriptionCard(
                         metadata = metadata,
                     )
 
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                    )
+
                     if (servers.isEmpty()) {
                         Text(
                             stringResource(R.string.home_no_servers_in_subscription),
