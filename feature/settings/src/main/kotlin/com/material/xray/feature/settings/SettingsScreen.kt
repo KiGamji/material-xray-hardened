@@ -1477,14 +1477,14 @@ internal fun SettingsNotice(
         modifier = Modifier
             .padding(horizontal = 16.dp)
             .clip(RoundedCornerShape(16.dp))
-            .background(MaterialTheme.colorScheme.tertiaryContainer)
+            .background(MaterialTheme.colorScheme.secondaryContainer)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(SettingsItemSpacing),
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onTertiaryContainer,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
         )
         action?.invoke(this)
     }
@@ -1504,6 +1504,9 @@ private fun OemAutostartBanner(directSettingsAvailable: Boolean, onOpenSettings:
             TextButton(
                 onClick = onOpenSettings,
                 modifier = Modifier.align(Alignment.End),
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ),
             ) {
                 Text(
                     stringResource(

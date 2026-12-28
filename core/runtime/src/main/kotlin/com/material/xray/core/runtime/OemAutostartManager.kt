@@ -4,6 +4,7 @@ import android.app.AppOpsManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -28,7 +29,6 @@ class OemAutostartManager(
     private val context: Context,
     private val rootShell: RootShell,
 ) {
-    private val targets = oemAutostartTargets(Build.MANUFACTURER)
     private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
     private val _guidance = MutableStateFlow(readGuidance())
     val guidance: StateFlow<OemAutostartGuidance> = _guidance.asStateFlow()
@@ -38,7 +38,7 @@ class OemAutostartManager(
     }
 
     suspend fun grantWithRoot(force: Boolean = false): Boolean {
-        if (!isXiaomiManufacturer(Build.MANUFACTURER)) return false
+        if (!hasXiaomiAutostartManager()) return false
         if (!force && readXiaomiAutostartMode(context) == AppOpsManager.MODE_ALLOWED) {
             preferences.edit().putBoolean(KEY_ROOT_GRANT_SUCCEEDED, true).apply()
             _guidance.value = readGuidance(granted = true)
@@ -66,7 +66,7 @@ class OemAutostartManager(
         grantWithRoot()
     }
 
-    suspend fun prepareForRootUpdate(): Boolean = !isXiaomiManufacturer(Build.MANUFACTURER) || grantWithRoot(force = true)
+    suspend fun prepareForRootUpdate(): Boolean = !hasXiaomiAutostartManager() || grantWithRoot(force = true)
 
     fun clearRootGrantAttempt() {
         preferences.edit()
@@ -77,7 +77,7 @@ class OemAutostartManager(
     }
 
     suspend fun refreshWithRoot() {
-        if (!isXiaomiManufacturer(Build.MANUFACTURER)) {
+        if (!hasXiaomiAutostartManager()) {
             refresh()
             return
         }
@@ -95,7 +95,7 @@ class OemAutostartManager(
     }
 
     fun openSettings() {
-        for (target in targets) {
+        for (target in activeTargets()) {
             val intent = target.toIntent()
             if (!canLaunch(intent)) continue
             if (runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess) return
@@ -106,21 +106,48 @@ class OemAutostartManager(
         )
     }
 
+    private fun activeTargets(): List<OemAutostartTarget> = installedOemAutostartTargets(
+        manufacturer = Build.MANUFACTURER,
+        isSystemPackageInstalled = ::isSystemPackageInstalled,
+    )
+
+    // Custom AOSP/LineageOS ROMs keep the hardware Build.MANUFACTURER from vendor props while
+    // omitting the stock OEM security manager packages and MIUI app-ops providers.
+    private fun hasXiaomiAutostartManager(): Boolean = isXiaomiManufacturer(Build.MANUFACTURER) &&
+        activeTargets().isNotEmpty()
+
     private fun readGuidance(
-        granted: Boolean = readGrantedState(),
+        granted: Boolean? = null,
     ): OemAutostartGuidance {
-        if (targets.isEmpty()) return OemAutostartGuidance(false, true, false)
+        val installedTargets = activeTargets()
+        if (installedTargets.isEmpty()) return OemAutostartGuidance(false, true, false)
         return OemAutostartGuidance(
             required = true,
-            granted = granted,
-            directSettingsAvailable = targets.any { canLaunch(it.toIntent()) },
+            granted = granted ?: readGrantedState(installedTargets),
+            directSettingsAvailable = installedTargets.any { canLaunch(it.toIntent()) },
         )
     }
 
-    private fun readGrantedState(): Boolean {
-        if (!isXiaomiManufacturer(Build.MANUFACTURER)) return false
+    private fun readGrantedState(installedTargets: List<OemAutostartTarget>): Boolean {
+        if (!isXiaomiManufacturer(Build.MANUFACTURER) || installedTargets.isEmpty()) return false
         return readXiaomiAutostartMode(context)?.let { it == AppOpsManager.MODE_ALLOWED }
             ?: preferences.getBoolean(KEY_ROOT_GRANT_SUCCEEDED, false)
+    }
+
+    private fun isSystemPackageInstalled(packageName: String): Boolean {
+        val appInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getApplicationInfo(
+                    packageName,
+                    PackageManager.ApplicationInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getApplicationInfo(packageName, 0)
+            }
+        }.getOrNull() ?: return false
+        val systemFlags = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
+        return appInfo.enabled && (appInfo.flags and systemFlags) != 0
     }
 
     private fun canLaunch(intent: Intent): Boolean {
@@ -253,6 +280,18 @@ internal fun oemAutostartTargets(manufacturer: String): List<OemAutostartTarget>
     )
 
     else -> emptyList()
+}
+
+internal fun installedOemAutostartTargets(
+    manufacturer: String,
+    isSystemPackageInstalled: (String) -> Boolean,
+): List<OemAutostartTarget> {
+    val candidates = oemAutostartTargets(manufacturer)
+    if (candidates.isEmpty()) return emptyList()
+    val installedByPackage = HashMap<String, Boolean>(candidates.size)
+    return candidates.filter { target ->
+        installedByPackage.getOrPut(target.packageName) { isSystemPackageInstalled(target.packageName) }
+    }
 }
 
 private fun isXiaomiManufacturer(manufacturer: String): Boolean = manufacturer.matchesOem("xiaomi", "redmi", "poco")

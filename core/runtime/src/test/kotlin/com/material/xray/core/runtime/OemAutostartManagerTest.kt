@@ -22,6 +22,21 @@ class OemAutostartManagerTest {
     }
 
     @Test
+    fun `filters OEM autostart targets to installed system packages so custom AOSP ROMs are skipped`() {
+        assertTrue(
+            installedOemAutostartTargets("Xiaomi") { false }.isEmpty(),
+        )
+        assertEquals(
+            listOf("com.miui.securitycenter"),
+            installedOemAutostartTargets("Xiaomi") { it == "com.miui.securitycenter" }.map { it.packageName },
+        )
+        assertEquals(
+            listOf("com.oplus.battery"),
+            installedOemAutostartTargets("OnePlus") { it == "com.oplus.battery" }.map { it.packageName },
+        )
+    }
+
+    @Test
     fun `builds and parses Xiaomi autostart app-op commands`() {
         val command = xiaomiAutostartGrantCommand("com.material.xray", userId = 10)
         assertTrue(command.contains("content query --user 10 --uri "))
