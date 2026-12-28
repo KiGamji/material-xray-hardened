@@ -28,6 +28,7 @@ import com.material.xray.core.model.XrayOutbound
 import com.material.xray.core.model.XrayRuntimeSettings
 import com.material.xray.core.model.withProfileDnsOverride
 import com.material.xray.core.xray.AppProxyRoute
+import com.material.xray.core.xray.ConfigGenerator
 import com.material.xray.core.xray.ServerAddressResolver
 import java.io.File
 import kotlinx.coroutines.CoroutineDispatcher
@@ -57,6 +58,7 @@ internal data class DirectBootProxyRouteSnapshot(
     val outboundTag: String,
     val server: ServerConfig,
     val applyRoutingRules: Boolean = false,
+    val inheritDefaultFallback: Boolean = false,
 )
 
 @Serializable
@@ -188,6 +190,7 @@ internal data class DirectBootSnapshot(
     val blockConnectionsWithoutVpn: Boolean = false,
     val bypassLan: Boolean = true,
     val directUids: Set<Int> = emptySet(),
+    val blockedUids: Set<Int> = emptySet(),
     val tunRoutes: List<DirectBootTunRouteSnapshot> = emptyList(),
     val proxyRoutes: List<DirectBootProxyRouteSnapshot> = emptyList(),
     val proxyServerIds: List<Long> = emptyList(),
@@ -203,6 +206,7 @@ internal data class DirectBootSnapshot(
 
     fun toAppRoutingPlan(): AppRoutingPlan = AppRoutingPlan(
         directUids = directUids,
+        blockedUids = blockedUids,
         proxyRoutes = proxyRoutes.map { route ->
             AppProxyRoute(
                 inboundTag = route.inboundTag,
@@ -210,6 +214,7 @@ internal data class DirectBootSnapshot(
                 outboundTag = route.outboundTag,
                 server = route.server,
                 applyRoutingRules = route.applyRoutingRules,
+                inheritDefaultFallback = route.inheritDefaultFallback,
             )
         },
         tunRoutes = tunRoutes.map { route ->
@@ -337,7 +342,11 @@ class DirectBootMirrorUpdater(
                 bypassCaptivePortal = { runtimeSettings.bypassCaptivePortal },
                 discoverAllProfiles = { true },
             )
-            val usesProxyDefault = (runtimeSettings.routingFallbackOutbound ?: runtimeSettings.defaultOutbound) == XrayOutbound.Proxy
+            val usesProxyDefault = ConfigGenerator().effectiveDefaultOutbound(
+                server = selectedServer,
+                defaultOutbound = runtimeSettings.defaultOutbound,
+                routingFallbackOutbound = runtimeSettings.routingFallbackOutbound,
+            ) == XrayOutbound.Proxy
             val plan = planner.build(
                 baseRouteTable = runtimeSettings.routeTable,
                 includeProxyRoutes = true,
@@ -355,6 +364,7 @@ class DirectBootMirrorUpdater(
                     blockConnectionsWithoutVpn = blockWithoutVpn,
                     bypassLan = bypassLan,
                     directUids = plan.directUids,
+                    blockedUids = plan.blockedUids,
                     tunRoutes = plan.tunRoutes.map { route ->
                         DirectBootTunRouteSnapshot(route.index, route.routeTable, route.uids)
                     },
@@ -365,6 +375,7 @@ class DirectBootMirrorUpdater(
                             outboundTag = route.outboundTag,
                             server = route.server,
                             applyRoutingRules = route.applyRoutingRules,
+                            inheritDefaultFallback = route.inheritDefaultFallback,
                         )
                     },
                     proxyServerIds = plan.proxyServerIds,

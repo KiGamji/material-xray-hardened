@@ -331,60 +331,30 @@ class TunManager internal constructor(
         )
         if (!guardResult.success) return guardResult
 
-        val uidRoutingCommands = defaultUidRoutingRuleCommands(
+        val uidRoutingCommands = buildFamilyUidRoutingCommands(
             routeTable = routeTable,
-            bypassUids = bypassUids + effectiveBlockedUids + appUids,
-            profileIds = routedProfileIds,
-        ).toMutableList()
-        if (effectiveBlockedUids.isNotEmpty()) {
-            uidRoutingCommands += includedUidRoutingRuleCommands(
-                routeTable = blockTable,
-                uids = effectiveBlockedUids,
-                priority = BLOCK_UID_RULE_PRIORITY,
-            )
-        }
-        appTunRoutes.forEach { route ->
-            uidRoutingCommands += includedUidRoutingRuleCommands(
-                routeTable = route.routeTable,
-                uids = route.uids,
-                priority = APP_UID_RULE_PRIORITY,
-            )
-        }
-        if (tunnelTetheredClients) {
-            uidRoutingCommands += tetherRoutingRuleCommand(routeTable)
-        }
-        if (!dnsProxyActive) {
-            uidRoutingCommands += systemDnsRoutingRuleCommand(routeTable)
-        }
-
-        val ipv6UidRoutingCommands = defaultUidRoutingRuleCommands(
+            blockTable = blockTable,
+            bypassUids = bypassUids,
+            blockedUids = effectiveBlockedUids,
+            appUids = appUids,
+            appTunRoutes = appTunRoutes,
+            routedProfileIds = routedProfileIds,
+            tunnelTetheredClients = tunnelTetheredClients,
+            includeSystemDns = !dnsProxyActive,
+            ruleCommand = "ip rule",
+        )
+        val ipv6UidRoutingCommands = buildFamilyUidRoutingCommands(
             routeTable = routeTable,
-            bypassUids = bypassUids + effectiveBlockedUids + appUids,
-            profileIds = routedProfileIds,
+            blockTable = blockTable,
+            bypassUids = bypassUids,
+            blockedUids = effectiveBlockedUids,
+            appUids = appUids,
+            appTunRoutes = appTunRoutes,
+            routedProfileIds = routedProfileIds,
+            tunnelTetheredClients = tunnelTetheredClients,
+            includeSystemDns = !dnsProxyActive && allowIpv6,
             ruleCommand = "ip -6 rule",
-        ).toMutableList()
-        if (effectiveBlockedUids.isNotEmpty()) {
-            ipv6UidRoutingCommands += includedUidRoutingRuleCommands(
-                routeTable = blockTable,
-                uids = effectiveBlockedUids,
-                priority = BLOCK_UID_RULE_PRIORITY,
-                ruleCommand = "ip -6 rule",
-            )
-        }
-        appTunRoutes.forEach { route ->
-            ipv6UidRoutingCommands += includedUidRoutingRuleCommands(
-                routeTable = route.routeTable,
-                uids = route.uids,
-                priority = APP_UID_RULE_PRIORITY,
-                ruleCommand = "ip -6 rule",
-            )
-        }
-        if (tunnelTetheredClients) {
-            ipv6UidRoutingCommands += tetherRoutingRuleCommand(routeTable, ruleCommand = "ip -6 rule")
-        }
-        if (!dnsProxyActive && allowIpv6) {
-            ipv6UidRoutingCommands += systemDnsRoutingRuleCommand(routeTable, ruleCommand = "ip -6 rule")
-        }
+        )
 
         val bypassRoute = physicalBypassRouteCommand(bypassTable, physicalRoute)
         val effectiveFwmark = effectiveBypassFwmark(fwmark)
@@ -507,6 +477,54 @@ class TunManager internal constructor(
             )
         } else {
             guardRemoval
+        }
+    }
+
+    private fun buildFamilyUidRoutingCommands(
+        routeTable: Int,
+        blockTable: Int,
+        bypassUids: Set<Int>,
+        blockedUids: Set<Int>,
+        appUids: Set<Int>,
+        appTunRoutes: List<AppTunRoute>,
+        routedProfileIds: Set<Int>,
+        tunnelTetheredClients: Boolean,
+        includeSystemDns: Boolean,
+        ruleCommand: String,
+    ): List<String> = buildList {
+        addAll(
+            defaultUidRoutingRuleCommands(
+                routeTable = routeTable,
+                bypassUids = bypassUids + blockedUids + appUids,
+                profileIds = routedProfileIds,
+                ruleCommand = ruleCommand,
+            ),
+        )
+        if (blockedUids.isNotEmpty()) {
+            addAll(
+                includedUidRoutingRuleCommands(
+                    routeTable = blockTable,
+                    uids = blockedUids,
+                    priority = BLOCK_UID_RULE_PRIORITY,
+                    ruleCommand = ruleCommand,
+                ),
+            )
+        }
+        appTunRoutes.forEach { route ->
+            addAll(
+                includedUidRoutingRuleCommands(
+                    routeTable = route.routeTable,
+                    uids = route.uids,
+                    priority = APP_UID_RULE_PRIORITY,
+                    ruleCommand = ruleCommand,
+                ),
+            )
+        }
+        if (tunnelTetheredClients) {
+            add(tetherRoutingRuleCommand(routeTable, ruleCommand = ruleCommand))
+        }
+        if (includeSystemDns) {
+            add(systemDnsRoutingRuleCommand(routeTable, ruleCommand = ruleCommand))
         }
     }
 

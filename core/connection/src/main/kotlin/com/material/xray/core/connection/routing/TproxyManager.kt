@@ -1218,7 +1218,10 @@ class TproxyManager internal constructor(
             )
             add("$tool -t mangle -A $chain -m owner --gid-owner $appUid -j RETURN")
             add("$tool -t mangle -A $chain -m owner --uid-owner $appUid -j RETURN")
-            tproxyUidRangeArguments(plan.bypassUids - appUid).forEach { range ->
+            tproxyUidRangeArguments(plan.blockedUids - appUid).forEach { range ->
+                add("$tool -t mangle -A $chain -m owner --uid-owner $range -j DROP")
+            }
+            tproxyUidRangeArguments(plan.bypassUids - plan.blockedUids - appUid).forEach { range ->
                 add("$tool -t mangle -A $chain -m owner --uid-owner $range -j RETURN")
             }
             if (state.connmarkTracking) {

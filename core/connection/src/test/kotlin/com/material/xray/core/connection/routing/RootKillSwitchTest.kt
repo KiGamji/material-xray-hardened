@@ -51,6 +51,7 @@ class RootKillSwitchTest {
         val tunPolicy = RootKillSwitchPolicy(
             appUid = 10_100,
             bypassUids = setOf(10_100),
+            blockedUids = setOf(10_333, 1_002),
             routeProfileIds = setOf(0),
             activeTunName = "wlan1",
             activeFwmark = 255,
@@ -58,7 +59,13 @@ class RootKillSwitchTest {
             tunnelTetheredClients = true,
         )
         val tunApply = RootKillSwitch.applyCommand(tunPolicy)
-        assertTrue(tunApply.contains("-o 'wlan1' -j RETURN") || tunApply.contains("-o wlan1 -j RETURN"))
+        val blockAppIdx = tunApply.indexOf("--uid-owner 10333 -p tcp -j REJECT")
+        val blockSysIdx = tunApply.indexOf("--uid-owner 1002 -p tcp -j REJECT")
+        val tunReturnIdx = tunApply.indexOf("-o wlan1 -j RETURN")
+        val lanReturnIdx = tunApply.indexOf("-d 192.168.0.0/16 -j RETURN")
+        assertFalse("iptables-restore must not receive single-quoted interface names", tunApply.contains("'wlan1'"))
+        assertTrue("Blocked app UIDs must drop before active TUN and LAN exemptions", blockAppIdx in 0..<tunReturnIdx && tunReturnIdx < lanReturnIdx)
+        assertTrue("Blocked routable system UIDs must drop before active TUN", blockSysIdx in 0..<tunReturnIdx)
         assertTrue(tunApply.contains("-m mark --mark 0x20000000/0x30000000 -j RETURN"))
         assertEquals(0, shSyntaxCheck(tunApply))
 

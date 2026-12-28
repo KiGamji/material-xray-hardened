@@ -91,16 +91,18 @@ class DirectBootMirrorTest {
                 blockConnectionsWithoutVpn = true,
                 bypassLan = false,
                 directUids = setOf(10150, 10_10150),
+                blockedUids = setOf(10160, 20160),
                 tunRoutes = listOf(
                     DirectBootTunRouteSnapshot(index = 1, routeTable = 142, uids = setOf(10200, 99200)),
                 ),
                 proxyRoutes = listOf(
                     DirectBootProxyRouteSnapshot(
-                        inboundTag = "app-in-default-selected",
+                        inboundTag = "app-in-default-7",
                         routeIndex = 1,
-                        outboundTag = "proxy",
+                        outboundTag = "app-proxy-default-7",
                         server = server,
                         applyRoutingRules = true,
+                        inheritDefaultFallback = true,
                     ),
                 ),
                 proxyServerIds = listOf(Long.MIN_VALUE),
@@ -120,14 +122,16 @@ class DirectBootMirrorTest {
                 listOf(TunManager.AppTunRoute(index = 1, routeTable = 142, uids = setOf(10200, 99200))),
                 loaded.toAppRoutingPlan().tunRoutes,
             )
+            assertEquals(setOf(10160, 20160), loaded.toAppRoutingPlan().blockedUids)
             assertEquals(
                 listOf(
                     AppProxyRoute(
-                        inboundTag = "app-in-default-selected",
+                        inboundTag = "app-in-default-7",
                         routeIndex = 1,
-                        outboundTag = "proxy",
+                        outboundTag = "app-proxy-default-7",
                         server = server,
                         applyRoutingRules = true,
+                        inheritDefaultFallback = true,
                     ),
                 ),
                 loaded.toAppRoutingPlan().proxyRoutes,

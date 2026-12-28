@@ -31,7 +31,13 @@ internal fun tproxyIpv6DnsMangleRules(
     add("$IPV6 -t mangle -A $chain -m owner --gid-owner $appUid -j RETURN")
     if (!state.rejectSystemIpv6Dns) return@buildList
     add("$IPV6 -t mangle -A $chain -m owner --uid-owner $appUid -j RETURN")
-    tproxyOutputReturnedCidrs(IPV6).forEach { cidr ->
+    tproxyLoopbackCidrs(IPV6).forEach { cidr ->
+        add("$IPV6 -t mangle -A $chain -d $cidr -j RETURN")
+    }
+    tproxyUidRanges(plan.blockedUids - appUid).forEach { range ->
+        add("$IPV6 -t mangle -A $chain -m owner --uid-owner ${range.tproxyArgument()} -j DROP")
+    }
+    tproxyMulticastBroadcastCidrs(IPV6).forEach { cidr ->
         add("$IPV6 -t mangle -A $chain -d $cidr -j RETURN")
     }
     state.standDownRoutes.filter { ':' in it }.forEach { cidr ->
@@ -51,7 +57,13 @@ internal fun tproxyIpv6RejectRules(
     val reject = "REJECT --reject-with icmp6-no-route"
     add("$IPV6 -t filter -A $chain -m owner --gid-owner $appUid -j RETURN")
     add("$IPV6 -t filter -A $chain -m owner --uid-owner $appUid -j RETURN")
-    tproxyOutputReturnedCidrs(IPV6).forEach { cidr ->
+    tproxyLoopbackCidrs(IPV6).forEach { cidr ->
+        add("$IPV6 -t filter -A $chain -d $cidr -j RETURN")
+    }
+    tproxyUidRanges(plan.blockedUids - appUid).forEach { range ->
+        add("$IPV6 -t filter -A $chain -m owner --uid-owner ${range.tproxyArgument()} -j $reject")
+    }
+    tproxyMulticastBroadcastCidrs(IPV6).forEach { cidr ->
         add("$IPV6 -t filter -A $chain -d $cidr -j RETURN")
     }
     // With IPv6 off for the core, what Stand down hands over goes to the other VPN instead of being refused.
@@ -142,7 +154,13 @@ internal fun tproxyOutputRules(
             )
         }
     }
-    tproxyOutputReturnedCidrs(tool).forEach { cidr ->
+    tproxyLoopbackCidrs(tool).forEach { cidr ->
+        add("$tool -t mangle -A $chain -d $cidr -j RETURN")
+    }
+    tproxyUidRanges(plan.blockedUids - appUid).forEach { range ->
+        add("$tool -t mangle -A $chain -m owner --uid-owner ${range.tproxyArgument()} -j DROP")
+    }
+    tproxyMulticastBroadcastCidrs(tool).forEach { cidr ->
         add("$tool -t mangle -A $chain -d $cidr -j RETURN")
     }
     // Stand down hands everything the other VPN routes, DNS included, to it for the UIDs it covers.
@@ -377,11 +395,19 @@ internal fun tproxyTetherBypassCidrs(
     }
 }
 
-private fun tproxyOutputReturnedCidrs(tool: String): List<String> = if (tool == IPV6) {
-    listOf("::1/128", "ff00::/8")
+private fun tproxyLoopbackCidrs(tool: String): List<String> = if (tool == IPV6) {
+    listOf("::1/128")
 } else {
-    listOf("127.0.0.0/8", "224.0.0.0/4", "255.255.255.255/32")
+    listOf("127.0.0.0/8")
 }
+
+private fun tproxyMulticastBroadcastCidrs(tool: String): List<String> = if (tool == IPV6) {
+    listOf("ff00::/8")
+} else {
+    listOf("224.0.0.0/4", "255.255.255.255/32")
+}
+
+private fun tproxyOutputReturnedCidrs(tool: String): List<String> = tproxyLoopbackCidrs(tool) + tproxyMulticastBroadcastCidrs(tool)
 
 private fun tproxyLocalLanCidrs(tool: String, state: TproxyRuntimeState? = null): List<String> {
     val base = if (tool == IPV6) {

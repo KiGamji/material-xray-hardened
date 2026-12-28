@@ -13,6 +13,7 @@ import com.material.xray.core.model.OtherVpnMode
 import com.material.xray.core.model.RootConnectionBackend
 import com.material.xray.core.model.ServerConfig
 import com.material.xray.core.model.SniffingMode
+import com.material.xray.core.model.XrayOutbound
 import com.material.xray.core.model.XrayRuntimeSettings
 import com.material.xray.core.telemetry.ConnectionTelemetryStep
 import com.material.xray.core.xray.ConfigGenerator
@@ -1439,6 +1440,7 @@ class ConnectionManager(
         lastKillSwitchPolicy = RootKillSwitchPolicy(
             appUid = environment.appUid,
             bypassUids = runtimeBypassUids(plan.directUids),
+            blockedUids = plan.blockedUids - environment.appUid,
             forcedProxyUids = plan.forcedProxyUids(),
             routeProfileIds = plan.routeProfileIds,
             bypassLan = tproxyState?.bypassLan ?: true,
@@ -1474,6 +1476,7 @@ class ConnectionManager(
         val policy = RootKillSwitchPolicy(
             appUid = environment.appUid,
             bypassUids = runtimeBypassUids(plan?.directUids ?: previous?.bypassUids.orEmpty()),
+            blockedUids = (plan?.blockedUids ?: previous?.blockedUids.orEmpty()) - environment.appUid,
             forcedProxyUids = plan?.forcedProxyUids() ?: previous?.forcedProxyUids.orEmpty(),
             routeProfileIds = plan?.routeProfileIds ?: previous?.routeProfileIds ?: setOf(0),
             bypassLan = bypassLan,
@@ -1886,6 +1889,7 @@ class ConnectionManager(
         val policy = RootKillSwitchPolicy(
             appUid = environment.appUid,
             bypassUids = runtimeBypassUids(setup.appRoutingPlan.directUids),
+            blockedUids = setup.appRoutingPlan.blockedUids - environment.appUid,
             forcedProxyUids = setup.appRoutingPlan.forcedProxyUids(),
             routeProfileIds = setup.appRoutingPlan.routeProfileIds,
             bypassLan = setup.runtimeSettings.bypassLan,
@@ -1975,6 +1979,7 @@ class ConnectionManager(
         val policy = RootKillSwitchPolicy(
             appUid = environment.appUid,
             bypassUids = runtimeBypassUids(plan.directUids),
+            blockedUids = plan.blockedUids - environment.appUid,
             forcedProxyUids = plan.forcedProxyUids(),
             routeProfileIds = plan.routeProfileIds,
             bypassLan = runtimeSettings.bypassLan,

@@ -3,7 +3,6 @@ package com.material.xray.core.connection.routing
 import com.material.xray.core.model.appUidRangeForProfile
 import com.material.xray.core.model.isExplicitlyRoutableUid
 import com.material.xray.core.root.RootShell
-import com.material.xray.core.root.shellQuote
 import com.material.xray.core.xray.FirewallCommands
 import com.material.xray.core.xray.FirewallCommands.IPV4
 import com.material.xray.core.xray.FirewallCommands.IPV6
@@ -13,6 +12,7 @@ import com.material.xray.core.xray.shellAnd
 data class RootKillSwitchPolicy(
     val appUid: Int,
     val bypassUids: Set<Int> = emptySet(),
+    val blockedUids: Set<Int> = emptySet(),
     val forcedProxyUids: Set<Int> = emptySet(),
     val routeProfileIds: Set<Int> = setOf(0),
     val bypassLan: Boolean = true,
@@ -85,6 +85,9 @@ class RootKillSwitch(
         private const val ANY_SOCKET_UID_RANGE = "0-2147483647"
         private val IPV4_LAN_CIDRS = listOf("10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16")
         private val IPV6_LAN_CIDRS = listOf("fc00::/7")
+        private val INTERFACE_PATTERN = Regex("[A-Za-z0-9_.:+-]{1,15}")
+        private val CIDR_PATTERN = Regex("[0-9A-Fa-f:.]+/[0-9]{1,3}")
+        private val UID_RANGE_PATTERN = Regex("[0-9]+(-[0-9]+)?")
 
         fun installedCheckCommand(): String = listOf(
             "$IPV4 -t filter -C OUTPUT -j $OUTPUT_CHAIN 2>/dev/null",
@@ -201,25 +204,32 @@ class RootKillSwitch(
             // 2. Link-layer provisioning minimum (DHCPv4/v6, IGMP, IPv6 NDP/SLAAC/MLD).
             addAll(linkLayerExemptions(pfx, isIpv6))
 
-            // 3. Active tunnel exemptions (active Root TUN interface or active Root TPROXY mark).
+            // 3. Per-app Block UIDs must drop before active tunnel, Direct/Bypass, other VPNs, and LAN.
+            val blockedUids = policy.blockedUids - policy.appUid
+            uidRanges(blockedUids).forEach { range ->
+                add("$pfx -m owner --uid-owner $range -p tcp -j REJECT --reject-with tcp-reset")
+                add("$pfx -m owner --uid-owner $range -j $fallbackReject")
+            }
+
+            // 4. Active tunnel exemptions (active Root TUN interface or active Root TPROXY mark).
             addAll(activeTunnelExemptions(pfx, isIpv6, policy))
 
-            // 4. User-configured Direct/Bypass UIDs & coexisting VPN routes.
-            uidRanges(policy.bypassUids - policy.appUid).forEach { range ->
+            // 5. User-configured Direct/Bypass UIDs & coexisting VPN routes.
+            uidRanges(policy.bypassUids - blockedUids - policy.appUid).forEach { range ->
                 add("$pfx -m owner --uid-owner $range -j RETURN")
             }
             addAll(otherVpnExemptions(pfx, isIpv6, policy))
 
-            // 5. Block DNS & Private DNS (ports 53 & 853) across ALL remaining UIDs (including UID 0 netd)
+            // 6. Block DNS & Private DNS (ports 53 & 853) across ALL remaining UIDs (including UID 0 netd)
             //    BEFORE Bypass LAN rules so router DNS (e.g. 192.168.1.1:53) never leaks while locked down.
             for (port in listOf(53, 853)) {
                 add("$pfx -p tcp --dport $port -j REJECT --reject-with tcp-reset")
                 add("$pfx -p udp --dport $port -j $dnsUdpReject")
             }
 
-            // 6. Explicitly forced-proxy UIDs ("Always Proxied" / forced system UIDs) must never
+            // 7. Explicitly forced-proxy UIDs ("Always Proxied" / forced system UIDs) must never
             //    bypass the tunnel onto local LAN subnets during lockdown.
-            val forcedUids = policy.forcedProxyUids - policy.bypassUids - policy.appUid
+            val forcedUids = policy.forcedProxyUids - policy.bypassUids - blockedUids - policy.appUid
             uidRanges(forcedUids).forEach { range ->
                 add("$pfx -m owner --uid-owner $range -p tcp -j REJECT --reject-with tcp-reset")
                 add("$pfx -m owner --uid-owner $range -j $fallbackReject")
@@ -259,11 +269,10 @@ class RootKillSwitch(
             val pfx = "$tool -t filter -A $FORWARD_CHAIN"
             val fallbackReject = if (isIpv6) "REJECT --reject-with icmp6-no-route" else "REJECT --reject-with icmp-net-unreachable"
             val familyAllowed = !isIpv6 || policy.allowIpv6
-            val tunName = policy.activeTunName?.takeIf { it.isNotBlank() }
+            val tunName = policy.activeTunName?.takeIf { it.isNotBlank() }?.let(::validatedInterface)
             if (policy.tunnelTetheredClients && familyAllowed && tunName != null) {
-                val tun = shellQuote(tunName)
-                add("$pfx -i $tun -j RETURN")
-                add("$pfx -o $tun -j RETURN")
+                add("$pfx -i $tunName -j RETURN")
+                add("$pfx -o $tunName -j RETURN")
             }
             if (policy.tunnelTetheredClients && familyAllowed && policy.hasActiveTproxyMark) {
                 add("$pfx -m mark --mark ${hex(requireNotNull(policy.activeTproxyMarkPrefix))}/${hex(requireNotNull(policy.activeTproxyMarkMask))} -j RETURN")
@@ -301,9 +310,9 @@ class RootKillSwitch(
             policy: RootKillSwitchPolicy,
         ): List<String> = buildList {
             val familyAllowed = !isIpv6 || policy.allowIpv6
-            val tunName = policy.activeTunName?.takeIf { it.isNotBlank() }
+            val tunName = policy.activeTunName?.takeIf { it.isNotBlank() }?.let(::validatedInterface)
             if (tunName != null && familyAllowed) {
-                add("$pfx -o ${shellQuote(tunName)} -j RETURN")
+                add("$pfx -o $tunName -j RETURN")
                 if (!policy.dnsProxyActive) {
                     add("$pfx -m mark --mark ${TunFirewallRules.SYSTEM_DNS_MARK_HEX}/${TunFirewallRules.SYSTEM_DNS_MARK_MASK_HEX} -j RETURN")
                 }
@@ -331,15 +340,15 @@ class RootKillSwitch(
             isIpv6: Boolean,
             policy: RootKillSwitchPolicy,
         ): List<String> = buildList {
-            val familyRoutes = policy.otherVpnRoutes.filter { (':' in it) == isIpv6 }
+            val familyRoutes = policy.otherVpnRoutes.filter { (':' in it) == isIpv6 }.map(::validatedCidr)
             if (familyRoutes.isEmpty()) return@buildList
-            val ranges = policy.otherVpnUidRanges
+            val ranges = policy.otherVpnUidRanges?.map(::validatedUidRange)
             if (ranges == null) {
-                familyRoutes.forEach { cidr -> add("$pfx -d ${shellQuote(cidr)} -j RETURN") }
+                familyRoutes.forEach { cidr -> add("$pfx -d $cidr -j RETURN") }
             } else {
                 ranges.forEach { range ->
                     familyRoutes.forEach { cidr ->
-                        add("$pfx -m owner --uid-owner ${shellQuote(range)} -d ${shellQuote(cidr)} -j RETURN")
+                        add("$pfx -m owner --uid-owner $range -d $cidr -j RETURN")
                     }
                 }
             }
@@ -374,6 +383,23 @@ class RootKillSwitch(
             }
             ranges += if (start == prev) "$start" else "$start-$prev"
             return ranges
+        }
+
+        // iptables-restore does not strip single quotes around arguments (`-o 'wlan1'` matches a
+        // literal 7-byte interface name), so rule tokens must be validated and emitted unquoted.
+        private fun validatedInterface(value: String): String {
+            require(INTERFACE_PATTERN.matches(value)) { "Invalid interface name: $value" }
+            return value
+        }
+
+        private fun validatedCidr(value: String): String {
+            require(CIDR_PATTERN.matches(value)) { "Invalid CIDR: $value" }
+            return value
+        }
+
+        private fun validatedUidRange(value: String): String {
+            require(UID_RANGE_PATTERN.matches(value)) { "Invalid UID range: $value" }
+            return value
         }
 
         private fun hex(value: Int): String = "0x${value.toUInt().toString(16)}"
