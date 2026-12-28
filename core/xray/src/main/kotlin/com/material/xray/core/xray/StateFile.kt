@@ -45,6 +45,8 @@ data class TproxyRuntimeState(
     val fakeDnsIpv6Pool: String? = null,
     /** Whether proxied TCP connections persist their TPROXY group mark in conntrack for ownerless `TIME_WAIT` packets. */
     val connmarkTracking: Boolean = false,
+    /** Whether routed client UDP port 443 packets are dropped in mangle OUTPUT for immediate TCP fallback. */
+    val blockQuic: Boolean = false,
 ) {
     val tetherIngress: TetherIngressState
         get() = tetherUpstreamInterface?.let { TetherIngressState.Active(it, dynamicLocalAddresses) }

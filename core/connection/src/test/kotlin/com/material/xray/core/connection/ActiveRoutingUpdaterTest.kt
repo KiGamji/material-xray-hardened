@@ -217,6 +217,8 @@ class ActiveRoutingUpdaterTest {
             appUid: Int,
             dnsProxyActive: Boolean,
             rejectSystemIpv6Dns: Boolean,
+            blockQuic: Boolean,
+            forcedProxyUids: Set<Int>,
         ): TunManager.RoutingResult {
             applyRoutingCalls += 1
             lastAllowIpv6 = allowIpv6

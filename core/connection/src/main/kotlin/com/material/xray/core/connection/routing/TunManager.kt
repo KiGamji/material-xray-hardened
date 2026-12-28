@@ -310,6 +310,8 @@ class TunManager internal constructor(
         appUid: Int = 0,
         dnsProxyActive: Boolean = false,
         rejectSystemIpv6Dns: Boolean = true,
+        blockQuic: Boolean = false,
+        forcedProxyUids: Set<Int> = emptySet(),
     ): RoutingResult {
         val managedAppTables = appRouteTables(routeTable, managedAppRouteCount)
             .plus(appTunRoutes.map { it.routeTable })
@@ -409,14 +411,20 @@ class TunManager internal constructor(
             appTunRoutes = appTunRoutes,
             ipv6UidRoutingCommands = ipv6UidRoutingCommands,
         )
-        val systemDnsCommand = TunFirewallRules.systemDnsFirewallSetupCommand(
+        val systemDnsCommand = buildSystemDnsFirewallSetupCommand(
             tunName = tunName,
             fwmark = effectiveFwmark,
             appUid = appUid,
-            bypassedRanges = includedUidRanges(effectiveBypassUids - appUid),
+            effectiveBypassUids = effectiveBypassUids,
+            effectiveBlockedUids = effectiveBlockedUids,
+            forcedProxyUids = forcedProxyUids,
             allowIpv6 = allowIpv6,
             dnsProxyActive = dnsProxyActive,
             rejectSystemIpv6Dns = rejectSystemIpv6Dns,
+            blockQuic = blockQuic,
+            bypassLan = bypassLan,
+            fakeDnsIpv4Pool = fakeDnsIpv4Pool,
+            fakeDnsIpv6Pool = fakeDnsIpv6Pool,
         )
         val extraSetup = buildList {
             add(ipBatchCommand(ipv4Setup, ipv6 = false))
@@ -486,6 +494,55 @@ class TunManager internal constructor(
         } else {
             guardRemoval
         }
+    }
+
+    private fun buildSystemDnsFirewallSetupCommand(
+        tunName: String,
+        fwmark: Int,
+        appUid: Int,
+        effectiveBypassUids: Set<Int>,
+        effectiveBlockedUids: Set<Int>,
+        forcedProxyUids: Set<Int>,
+        allowIpv6: Boolean,
+        dnsProxyActive: Boolean,
+        rejectSystemIpv6Dns: Boolean,
+        blockQuic: Boolean,
+        bypassLan: Boolean,
+        fakeDnsIpv4Pool: String?,
+        fakeDnsIpv6Pool: String?,
+    ): String = TunFirewallRules.systemDnsFirewallSetupCommand(
+        tunName = tunName,
+        fwmark = fwmark,
+        appUid = appUid,
+        bypassedRanges = includedUidRanges(effectiveBypassUids - appUid),
+        allowIpv6 = allowIpv6,
+        dnsProxyActive = dnsProxyActive,
+        rejectSystemIpv6Dns = rejectSystemIpv6Dns,
+        blockQuic = blockQuic,
+        forcedProxyRanges = includedUidRanges(forcedProxyUids - effectiveBlockedUids - appUid),
+        quicExemptIpv4Cidrs = quicExemptLanCidrs(
+            enabled = bypassLan && blockQuic,
+            alwaysBypassCidrs = IPV4_ALWAYS_BYPASS_CIDRS,
+            lanCidrs = IPV4_LAN_CIDRS,
+            activeFakeDnsPool = fakeDnsIpv4Pool.takeIf { dnsProxyActive },
+        ),
+        quicExemptIpv6Cidrs = quicExemptLanCidrs(
+            enabled = bypassLan && blockQuic && allowIpv6,
+            alwaysBypassCidrs = IPV6_ALWAYS_BYPASS_CIDRS,
+            lanCidrs = IPV6_LAN_CIDRS,
+            activeFakeDnsPool = fakeDnsIpv6Pool.takeIf { dnsProxyActive },
+        ),
+    )
+
+    private fun quicExemptLanCidrs(
+        enabled: Boolean,
+        alwaysBypassCidrs: List<String>,
+        lanCidrs: List<String>,
+        activeFakeDnsPool: String?,
+    ): List<String> = if (enabled) {
+        alwaysBypassCidrs + subtractCidrs(lanCidrs, listOfNotNull(activeFakeDnsPool))
+    } else {
+        emptyList()
     }
 
     private fun buildFamilyUidRoutingCommands(

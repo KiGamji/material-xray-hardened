@@ -174,6 +174,7 @@ class ActiveTproxyRoutingTest {
             dnsProxyActive: Boolean,
             fakeDnsIpv4Pool: String?,
             fakeDnsIpv6Pool: String?,
+            blockQuic: Boolean,
         ): TproxyTrafficPlan = error("Topology change should return false before building a replacement plan")
 
         override suspend fun readLocalAddresses(includeIpv6: Boolean): List<String> = emptyList()

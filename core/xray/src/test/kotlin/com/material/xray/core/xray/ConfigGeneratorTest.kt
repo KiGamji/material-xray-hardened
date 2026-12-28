@@ -592,7 +592,7 @@ class ConfigGeneratorTest {
     @Test
     fun `includes enabled preset routing rules`() {
         val routingRules = RoutingRuleCatalog.rulesFor(RoutingRulePreset.Russia)
-        val config = generator.generate(vlessReality, routingRules = routingRules)
+        val config = generator.generate(vlessReality, routingRules = routingRules, blockQuic = true)
         val json = Json.parseToJsonElement(config).jsonObject
         val rules = json["routing"]!!.jsonObject["rules"]!!.jsonArray
 
@@ -604,6 +604,11 @@ class ConfigGeneratorTest {
             it.jsonObject["domain"]?.jsonArray?.any { domain ->
                 domain.jsonPrimitive.content == "geosite:private"
             } == true
+        }
+        val quicUdp443Rule = rules.firstOrNull {
+            it.jsonObject["outboundTag"]?.jsonPrimitive?.content == "block" &&
+                it.jsonObject["network"]?.jsonPrimitive?.content == "udp" &&
+                it.jsonObject["port"]?.jsonPrimitive?.content == "443"
         }
         val quicRule = rules.firstOrNull {
             it.jsonObject["protocol"]?.jsonArray?.any { protocol ->
@@ -622,7 +627,8 @@ class ConfigGeneratorTest {
 
         assertNotNull("Should include enabled LAN IP direct rule", lanIpRule)
         assertNotNull("Should include enabled LAN domain direct rule", lanDomainRule)
-        assertNotNull("Block QUIC should be enabled in regional presets", quicRule)
+        assertNotNull("Should include UDP 443 block rule when Block QUIC is enabled", quicUdp443Rule)
+        assertNotNull("Should include detected QUIC block rule when Block QUIC is enabled", quicRule)
         assertNull("Block Ads should be disabled by default", adsRule)
         assertNull("Default Proxy preset should not be emitted", defaultProxyRule)
     }

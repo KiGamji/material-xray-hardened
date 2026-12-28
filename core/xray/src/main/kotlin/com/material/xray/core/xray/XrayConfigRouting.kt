@@ -180,6 +180,7 @@ internal fun buildRouting(
     routingRules: List<RoutingRule>,
     appProxyRoutes: List<AppProxyRoute> = emptyList(),
     bypassLan: Boolean = true,
+    blockQuic: Boolean = false,
     dnsServers: String = "",
     domesticDnsServers: String = "",
     syntheticDnsAddress: String? = null,
@@ -254,6 +255,10 @@ internal fun buildRouting(
             if (bypassLan) {
                 add(lanIpRoutingRule())
                 add(lanDomainRoutingRule())
+            }
+            if (blockQuic && interceptedDnsInboundTags.isNotEmpty()) {
+                add(quicUdp443BlockRule(interceptedDnsInboundTags))
+                add(quicDetectedProtocolBlockRule(interceptedDnsInboundTags))
             }
             routingRules.filter { it.enabled }.forEach { rule ->
                 rule.toXrayRules().forEach { xrayRule ->
@@ -395,6 +400,21 @@ private fun syntheticDnsPeerBlockRule(matcher: Map<String, JsonElement>, address
     put("type", "field")
     matcher.forEach { (key, value) -> put(key, value) }
     put("ip", buildJsonArray { add(address) })
+    put("outboundTag", "block")
+}
+
+private fun quicUdp443BlockRule(inboundTags: List<String>) = buildJsonObject {
+    put("type", "field")
+    put("inboundTag", buildJsonArray { inboundTags.forEach { add(it) } })
+    put("network", "udp")
+    put("port", "443")
+    put("outboundTag", "block")
+}
+
+private fun quicDetectedProtocolBlockRule(inboundTags: List<String>) = buildJsonObject {
+    put("type", "field")
+    put("inboundTag", buildJsonArray { inboundTags.forEach { add(it) } })
+    put("protocol", buildJsonArray { add("quic") })
     put("outboundTag", "block")
 }
 

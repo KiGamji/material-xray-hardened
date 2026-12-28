@@ -103,7 +103,7 @@ private fun validateSettingsDefaultsRevision(sourceRevision: Int) {
     }
 }
 
-internal const val CURRENT_SETTINGS_DEFAULTS_REVISION = 14
+internal const val CURRENT_SETTINGS_DEFAULTS_REVISION = 15
 private const val PREVIOUS_XRAY_BUFFER_SIZE_KIB = 512
 private const val PREVIOUS_TUN_NAME = "xray0"
 private const val PREVIOUS_DNS_SERVERS = "1.1.1.1,1.0.0.1"
@@ -169,6 +169,7 @@ private val SETTINGS_DEFAULT_CHANGES = listOf(
         previousDefault = GeoDataDefaults.PREVIOUS_V2FLY_GEOSITE_URL,
     ),
     materializeLegacyDefaultRoutingRules(revision = 14),
+    migrateLegacyBlockQuicRuleToSetting(revision = 15),
 )
 
 /** The IPv6 switch became a mode. Only an explicit off stays off; everyone else gets Auto, the new default. */
@@ -273,6 +274,36 @@ private fun materializeLegacyDefaultRoutingRules(revision: Int): SettingDefaultC
         if (materialized.isNotEmpty()) {
             preferences[SettingsRepository.ROUTING_RULES] = encodeLegacyRoutingRules(materialized)
             preferences[SettingsRepository.ROUTING_RULES_VERSION] = SettingsRepository.CURRENT_ROUTING_RULES_VERSION
+        } else {
+            preferences.remove(SettingsRepository.ROUTING_RULES)
+            preferences.remove(SettingsRepository.ROUTING_RULES_VERSION)
+        }
+    }
+}
+
+/**
+ * Retires untouched built-in `block-quic` routing rules into the dedicated `Block QUIC` transport
+ * setting while preserving the rule's enabled/disabled state and leaving user-modified QUIC rules alone.
+ */
+private fun migrateLegacyBlockQuicRuleToSetting(revision: Int): SettingDefaultChange = object : SettingDefaultChange {
+    override val revision = revision
+
+    override fun apply(preferences: MutablePreferences, isFreshStore: Boolean) {
+        if (isFreshStore) return
+        val rulesEncoded = preferences[SettingsRepository.ROUTING_RULES] ?: return
+        val rulesVersion = preferences[SettingsRepository.ROUTING_RULES_VERSION]
+        if (rulesEncoded.isBlank() || rulesVersion != SettingsRepository.CURRENT_ROUTING_RULES_VERSION) return
+        val savedRules = decodeLegacyRoutingRulesOrNull(rulesEncoded) ?: return
+        val (legacyQuicRules, remainingRules) = savedRules.partition(RoutingRuleCatalog::isUntouchedLegacyBlockQuic)
+        if (legacyQuicRules.isEmpty()) return
+        if (preferences[SettingsRepository.BLOCK_QUIC] == null) {
+            val wasEnabled = legacyQuicRules.any { it.enabled }
+            if (!wasEnabled) {
+                preferences[SettingsRepository.BLOCK_QUIC] = false
+            }
+        }
+        if (remainingRules.isNotEmpty()) {
+            preferences[SettingsRepository.ROUTING_RULES] = encodeLegacyRoutingRules(remainingRules)
         } else {
             preferences.remove(SettingsRepository.ROUTING_RULES)
             preferences.remove(SettingsRepository.ROUTING_RULES_VERSION)

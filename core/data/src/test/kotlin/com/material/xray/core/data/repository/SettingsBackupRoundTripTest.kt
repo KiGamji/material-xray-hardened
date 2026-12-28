@@ -184,7 +184,11 @@ class SettingsBackupRoundTripTest {
             ),
             sourceBackupVersion = BackupData.CURRENT_VERSION,
         )
-        assertEquals(RoutingRuleCatalog.legacyDefaults(), repository.customRoutingRules.first())
+        assertEquals(
+            RoutingRuleCatalog.legacyDefaults().filterNot(RoutingRuleCatalog::isUntouchedLegacyBlockQuic),
+            repository.customRoutingRules.first(),
+        )
+        assertEquals(false, repository.blockQuic.first())
 
         repository.restoreFromMap(
             mapOf(SETTINGS_DEFAULTS_REVISION.name to CURRENT_SETTINGS_DEFAULTS_REVISION.toString()),
@@ -230,6 +234,7 @@ class SettingsBackupRoundTripTest {
             "auto_connect" to true,
             "block_connections_without_vpn" to true,
             "bypass_lan" to false,
+            "block_quic" to false,
             "bypass_captive_portal" to false,
             "tunnel_tethered_clients" to true,
             "device_tunnel" to false,

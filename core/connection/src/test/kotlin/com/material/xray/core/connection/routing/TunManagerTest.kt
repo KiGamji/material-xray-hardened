@@ -764,6 +764,39 @@ class TunManagerTest {
         assertTrue(joined.contains("rule add iif lo uidrange 10430-10499 table 100 prio 9990"))
     }
 
+    @Test
+    fun `applyRouting exempts LAN CIDRs minus active FakeDNS pool from Root TUN QUIC UDP 443 reject`() = runTest {
+        val commands = mutableListOf<String>()
+        val manager = TunManager { command ->
+            commands += command
+            successfulCommand()
+        }
+
+        val result = manager.applyRouting(
+            tunName = "wlan1",
+            routeTable = 100,
+            bypassTable = 101,
+            fwmark = 255,
+            bypassUids = emptySet(),
+            allowIpv6 = true,
+            physicalRoute = TunManager.PhysicalRoute("wlan0", "192.168.1.1", "main"),
+            bypassLan = true,
+            blockQuic = true,
+            dnsProxyActive = true,
+            fakeDnsIpv4Pool = "100.64.0.0/16",
+            fakeDnsIpv6Pool = "fd00::/16",
+            appUid = 10_429,
+        )
+
+        assertTrue(result.success)
+        val joined = commands.joinToString("\n")
+        val lanReturnIndex = joined.indexOf("-A MXTDF -o 'wlan1' -d 192.168.0.0/16 -p udp --dport 443 -j RETURN")
+        val udpRejectIndex = joined.indexOf("-A MXTDF -o 'wlan1' -p udp --dport 443 -j REJECT")
+        assertTrue(lanReturnIndex in 0..<udpRejectIndex)
+        assertFalse(joined.contains("-d 100.64.0.0/10 -p udp --dport 443 -j RETURN"))
+        assertTrue(joined.contains("-d 100.65.0.0/16 -p udp --dport 443 -j RETURN"))
+    }
+
     private fun shProcess(command: String, syntaxOnly: Boolean = false): ProcessBuilder {
         val flag = if (syntaxOnly) "-n -c" else "-c"
         return ProcessBuilder("sh", "-c", "set -f; IFS=; exec sh $flag \$MXRAY_TEST_CMD").apply {

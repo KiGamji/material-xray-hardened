@@ -27,21 +27,21 @@ class SettingsRoutingRulesTest {
 
     @Test
     fun `applying presets appends only rules that have no equivalent rule yet`() = runBlocking {
-        assertEquals(3, repository.appendRoutingRulesIfAbsent(RoutingRuleCatalog.rulesFor(RoutingRulePreset.Russia)))
+        assertEquals(2, repository.appendRoutingRulesIfAbsent(RoutingRuleCatalog.rulesFor(RoutingRulePreset.Russia)))
         assertEquals(
-            listOf("block-quic", "block-ads", "ru-direct"),
+            listOf("block-ads", "ru-direct"),
             repository.customRoutingRules.first().map(RoutingRule::id),
         )
 
         assertEquals(1, repository.appendRoutingRulesIfAbsent(RoutingRuleCatalog.rulesFor(RoutingRulePreset.China)))
         assertEquals(
-            listOf("block-quic", "block-ads", "ru-direct", "cn-direct"),
+            listOf("block-ads", "ru-direct", "cn-direct"),
             repository.customRoutingRules.first().map(RoutingRule::id),
         )
 
         assertEquals(0, repository.appendRoutingRulesIfAbsent(RoutingRuleCatalog.rulesFor(RoutingRulePreset.Russia)))
         assertEquals(
-            listOf("block-quic", "block-ads", "ru-direct", "cn-direct"),
+            listOf("block-ads", "ru-direct", "cn-direct"),
             repository.customRoutingRules.first().map(RoutingRule::id),
         )
     }

@@ -290,7 +290,6 @@ object RoutingRuleCatalog {
     )
 
     fun rulesFor(preset: RoutingRulePreset): List<RoutingRule> = listOf(
-        blockQuicRule(enabled = true),
         blockAdsRule(),
         when (preset) {
             RoutingRulePreset.Russia -> ruDirectRule()
@@ -298,6 +297,10 @@ object RoutingRuleCatalog {
             RoutingRulePreset.Iran -> irDirectRule()
         },
     )
+
+    fun isUntouchedLegacyBlockQuic(rule: RoutingRule): Boolean = rule.id == RULE_ID_BLOCK_QUIC &&
+        rule.name == "Block QUIC" &&
+        rule.isEquivalentTo(blockQuicRule(enabled = true))
 
     fun presetRulesById(): Map<String, RoutingRule> = listOf(
         ruDirectRule(),

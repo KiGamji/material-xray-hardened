@@ -34,6 +34,7 @@ interface ActiveRoutingController {
         allowIpv6: Boolean,
         tunnelTetheredClients: Boolean,
         bypassLan: Boolean,
+        blockQuic: Boolean = false,
         fakeDnsIpv4Pool: String? = null,
         fakeDnsIpv6Pool: String? = null,
     ): Boolean
@@ -91,6 +92,8 @@ interface TunRoutingGateway {
         appUid: Int = 0,
         dnsProxyActive: Boolean = false,
         rejectSystemIpv6Dns: Boolean = true,
+        blockQuic: Boolean = false,
+        forcedProxyUids: Set<Int> = emptySet(),
     ): TunManager.RoutingResult
 
     suspend fun replacePhysicalBypassRoute(
@@ -177,6 +180,8 @@ class TunManagerRoutingGateway(
         appUid: Int,
         dnsProxyActive: Boolean,
         rejectSystemIpv6Dns: Boolean,
+        blockQuic: Boolean,
+        forcedProxyUids: Set<Int>,
     ): TunManager.RoutingResult = tunManager.applyRouting(
         tunName = tunName,
         fwmark = fwmark,
@@ -197,6 +202,8 @@ class TunManagerRoutingGateway(
         appUid = appUid,
         dnsProxyActive = dnsProxyActive,
         rejectSystemIpv6Dns = rejectSystemIpv6Dns,
+        blockQuic = blockQuic,
+        forcedProxyUids = forcedProxyUids,
     )
 
     override suspend fun replacePhysicalBypassRoute(
@@ -260,6 +267,7 @@ class ActiveRoutingUpdater(
         allowIpv6: Boolean,
         tunnelTetheredClients: Boolean,
         bypassLan: Boolean,
+        blockQuic: Boolean,
         fakeDnsIpv4Pool: String?,
         fakeDnsIpv6Pool: String?,
     ): Boolean {
@@ -353,6 +361,8 @@ class ActiveRoutingUpdater(
                         appUid = appUidProvider(),
                         dnsProxyActive = dnsProxyActive,
                         rejectSystemIpv6Dns = !dnsProxyActive && !hasIpv6OnlyNetworkDns(),
+                        blockQuic = blockQuic,
+                        forcedProxyUids = appRoutingPlan.ruleIgnoringProxyUids(),
                     )
                 },
             ),

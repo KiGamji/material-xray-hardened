@@ -233,7 +233,7 @@ class SettingsDefaultMigrationTest {
         assertEquals("direct", migrated[SettingsRepository.PROVIDER_ROUTING_FALLBACK_OUTBOUND])
         assertEquals(2, migrated[SettingsRepository.ROUTING_RULES_VERSION])
         assertEquals(
-            listOf("ru-direct", "block-quic"),
+            listOf("ru-direct"),
             decodeRules(migrated[SettingsRepository.ROUTING_RULES]!!).map(RoutingRule::id),
         )
         assertNull(migrated[SettingsRepository.ROUTING_RULE_STATES])
@@ -423,7 +423,7 @@ class SettingsDefaultMigrationTest {
     }
 
     @Test
-    fun `upgrading install without saved custom rules materializes legacy defaults`() = runTest {
+    fun `upgrading install without saved custom rules materializes legacy defaults and migrates block-quic`() = runTest {
         val preferences = mutablePreferencesOf(
             SETTINGS_DEFAULTS_REVISION to 13,
             SettingsRepository.ROUTING_POLICY_CONTROL to RoutingPolicyControl.User.value,
@@ -431,14 +431,18 @@ class SettingsDefaultMigrationTest {
 
         val migrated = SettingsDefaultMigration().migrate(preferences)
 
-        assertEquals(RoutingRuleCatalog.legacyDefaults(), decodeRules(migrated[SettingsRepository.ROUTING_RULES]!!))
+        assertEquals(
+            RoutingRuleCatalog.legacyDefaults().filterNot { it.id == RoutingRuleCatalog.RULE_ID_BLOCK_QUIC },
+            decodeRules(migrated[SettingsRepository.ROUTING_RULES]!!),
+        )
+        assertEquals(false, migrated[SettingsRepository.BLOCK_QUIC])
         assertEquals(SettingsRepository.CURRENT_ROUTING_RULES_VERSION, migrated[SettingsRepository.ROUTING_RULES_VERSION])
         assertNull(migrated[SettingsRepository.DELETED_DEFAULT_ROUTING_RULE_IDS])
         assertNull(migrated[SettingsRepository.ROUTING_RULE_STATES])
     }
 
     @Test
-    fun `upgrading install with legacy rule states and deletions preserves them`() = runTest {
+    fun `upgrading install with legacy rule states and deletions preserves them and enables blockQuic`() = runTest {
         val preferences = mutablePreferencesOf(
             SETTINGS_DEFAULTS_REVISION to 13,
             SettingsRepository.ROUTING_RULE_STATES to """{"block-quic":true}""",
@@ -448,14 +452,14 @@ class SettingsDefaultMigrationTest {
         val migrated = SettingsDefaultMigration().migrate(preferences)
         val rules = decodeRules(migrated[SettingsRepository.ROUTING_RULES]!!)
 
-        assertEquals(listOf("ru-direct", "block-quic"), rules.map(RoutingRule::id))
-        assertTrue(rules.first { it.id == "block-quic" }.enabled)
+        assertEquals(listOf("ru-direct"), rules.map(RoutingRule::id))
+        assertNull(migrated[SettingsRepository.BLOCK_QUIC])
         assertNull(migrated[SettingsRepository.DELETED_DEFAULT_ROUTING_RULE_IDS])
         assertNull(migrated[SettingsRepository.ROUTING_RULE_STATES])
     }
 
     @Test
-    fun `upgrading install with saved custom rules preserves deletions and strips retired defaults`() = runTest {
+    fun `upgrading install with saved custom rules preserves deletions and migrates disabled block-quic`() = runTest {
         val saved = listOf(
             RoutingRule(id = "default-proxy", name = "Default", outboundTag = "proxy", port = "0-65535"),
             RoutingRule(id = "custom-1", name = "Work", outboundTag = "direct", domains = listOf("domain:work.example")),
@@ -470,8 +474,8 @@ class SettingsDefaultMigrationTest {
         val migrated = SettingsDefaultMigration().migrate(preferences)
         val rules = decodeRules(migrated[SettingsRepository.ROUTING_RULES]!!)
 
-        assertEquals(listOf("custom-1", "block-quic"), rules.map(RoutingRule::id))
-        assertFalse(rules.first { it.id == "block-quic" }.enabled)
+        assertEquals(listOf("custom-1"), rules.map(RoutingRule::id))
+        assertEquals(false, migrated[SettingsRepository.BLOCK_QUIC])
         assertNull(migrated[SettingsRepository.DELETED_DEFAULT_ROUTING_RULE_IDS])
     }
 
@@ -489,7 +493,7 @@ class SettingsDefaultMigrationTest {
     }
 
     @Test
-    fun `upgrading install with malformed saved rules falls back to legacy defaults`() = runTest {
+    fun `upgrading install with malformed saved rules falls back to legacy defaults and migrates block-quic`() = runTest {
         val preferences = mutablePreferencesOf(
             SETTINGS_DEFAULTS_REVISION to 13,
             SettingsRepository.ROUTING_RULES to "not-valid-json",
@@ -501,10 +505,32 @@ class SettingsDefaultMigrationTest {
         val migrated = SettingsDefaultMigration().migrate(preferences)
         val rules = decodeRules(migrated[SettingsRepository.ROUTING_RULES]!!)
 
-        assertEquals(listOf("ru-direct", "block-quic"), rules.map(RoutingRule::id))
-        assertTrue(rules.first { it.id == "block-quic" }.enabled)
+        assertEquals(listOf("ru-direct"), rules.map(RoutingRule::id))
+        assertNull(migrated[SettingsRepository.BLOCK_QUIC])
         assertNull(migrated[SettingsRepository.DELETED_DEFAULT_ROUTING_RULE_IDS])
         assertNull(migrated[SettingsRepository.ROUTING_RULE_STATES])
+    }
+
+    @Test
+    fun `revision fifteen leaves customized block-quic rule untouched in custom routing`() = runTest {
+        val customQuic = RoutingRule(
+            id = "block-quic",
+            name = "Block QUIC",
+            outboundTag = "block",
+            domains = listOf("domain:video.example"),
+            protocols = listOf("quic"),
+            enabled = false,
+        )
+        val preferences = mutablePreferencesOf(
+            SETTINGS_DEFAULTS_REVISION to 14,
+            SettingsRepository.ROUTING_RULES to encodeRules(listOf(customQuic)),
+            SettingsRepository.ROUTING_RULES_VERSION to SettingsRepository.CURRENT_ROUTING_RULES_VERSION,
+        )
+
+        val migrated = SettingsDefaultMigration().migrate(preferences)
+
+        assertEquals(listOf(customQuic), decodeRules(migrated[SettingsRepository.ROUTING_RULES]!!))
+        assertNull(migrated[SettingsRepository.BLOCK_QUIC])
     }
 
     private fun encodeRules(rules: List<RoutingRule>): String = json.encodeToString(ListSerializer(RoutingRule.serializer()), rules)

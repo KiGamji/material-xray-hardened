@@ -202,7 +202,7 @@ class TproxyManager internal constructor(
         if (result.success) {
             guardCoversTethering = plan.runtimeState.tetherUpstreamInterface != null
         } else {
-            executeCommand(guardCleanupCommand(appUid))
+            val _ = executeCommand(guardCleanupCommand(appUid))
         }
         return result
     }
@@ -506,6 +506,7 @@ class TproxyManager internal constructor(
             fakeDnsIpv4Pool: String? = null,
             fakeDnsIpv6Pool: String? = null,
             connmarkTracking: Boolean = false,
+            blockQuic: Boolean = false,
         ): TproxyRuntimeState {
             require(groups.isNotEmpty())
             require(groups.size == ports.size)
@@ -539,6 +540,7 @@ class TproxyManager internal constructor(
                 fakeDnsIpv4Pool = fakeDnsIpv4Pool,
                 fakeDnsIpv6Pool = fakeDnsIpv6Pool.takeIf { allowIpv6 },
                 connmarkTracking = connmarkTracking,
+                blockQuic = blockQuic,
             ).followingOtherVpn(otherVpnRoutes, otherVpnUidRanges)
         }
 

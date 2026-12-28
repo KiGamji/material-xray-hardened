@@ -323,6 +323,7 @@ internal class XrayConfigWriter(
             logLevel = settings.logLevel,
             defaultOutbound = settings.defaultOutbound,
             bypassLan = settings.bypassLan,
+            blockQuic = settings.blockQuic,
             allowIpv6 = settings.allowIpv6,
             routingRules = settings.routingRules,
             profileRoutingInsertIndex = settings.profileRoutingInsertIndex ?: settings.routingRules.size,

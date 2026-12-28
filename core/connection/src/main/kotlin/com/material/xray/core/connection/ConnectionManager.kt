@@ -197,14 +197,19 @@ class ConnectionManager(
                 appRoutingPlan = appRoutingPlan,
                 overrideFakeDnsPools = overrideFakeDnsPools,
             )
-            val resolvedRuntimeSettings = if (dnsProxySetup is RootDnsProxySetup.FallbackToOverride) {
-                effectiveRuntimeSettings.copy(sniffingMode = SniffingMode.Override)
-            } else {
-                effectiveRuntimeSettings
-            }
+            val effectiveFakeDnsIpv4 = overrideFakeDnsPools?.first ?: effectiveRuntimeSettings.fakeDnsIpv4Pool
+            val effectiveFakeDnsIpv6 = overrideFakeDnsPools?.second ?: effectiveRuntimeSettings.fakeDnsIpv6Pool
+            val resolvedRuntimeSettings = (
+                if (dnsProxySetup is RootDnsProxySetup.FallbackToOverride) {
+                    effectiveRuntimeSettings.copy(sniffingMode = SniffingMode.Override)
+                } else {
+                    effectiveRuntimeSettings
+                }
+                ).copy(
+                fakeDnsIpv4Pool = effectiveFakeDnsIpv4,
+                fakeDnsIpv6Pool = effectiveFakeDnsIpv6,
+            )
             val dnsProxyActive = dnsProxySetup is RootDnsProxySetup.Started
-            val effectiveFakeDnsIpv4 = overrideFakeDnsPools?.first ?: resolvedRuntimeSettings.fakeDnsIpv4Pool
-            val effectiveFakeDnsIpv6 = overrideFakeDnsPools?.second ?: resolvedRuntimeSettings.fakeDnsIpv6Pool
             val activeFakeDnsIpv4 = effectiveFakeDnsIpv4.takeIf { dnsProxyActive }
             val activeFakeDnsIpv6 = effectiveFakeDnsIpv6.takeIf { dnsProxyActive && resolvedRuntimeSettings.allowIpv6 }
             val tproxyPreparation = prepareTproxyPlan(
@@ -541,6 +546,7 @@ class ConnectionManager(
                 dnsProxyActive = dnsProxyActive,
                 fakeDnsIpv4Pool = fakeDnsIpv4Pool,
                 fakeDnsIpv6Pool = fakeDnsIpv6Pool,
+                blockQuic = runtimeSettings.blockQuic,
             ),
         )
     }
@@ -979,6 +985,7 @@ class ConnectionManager(
                 allowIpv6 = settings.allowIpv6,
                 tunnelTetheredClients = settings.tunnelTetheredClients,
                 bypassLan = settings.bypassLan,
+                blockQuic = settings.blockQuic,
                 appRoutingPlan = setup.appRoutingPlan,
                 fakeDnsIpv4Pool = settings.fakeDnsIpv4Pool.takeIf { setup.dnsProxy != null },
                 fakeDnsIpv6Pool = settings.fakeDnsIpv6Pool.takeIf { setup.dnsProxy != null && settings.allowIpv6 },
@@ -1077,6 +1084,7 @@ class ConnectionManager(
         allowIpv6: Boolean,
         tunnelTetheredClients: Boolean,
         bypassLan: Boolean,
+        blockQuic: Boolean = false,
         appRoutingPlan: AppRoutingPlan,
         fakeDnsIpv4Pool: String? = null,
         fakeDnsIpv6Pool: String? = null,
@@ -1116,6 +1124,8 @@ class ConnectionManager(
                         appUid = environment.appUid,
                         dnsProxyActive = dnsProxyActive,
                         rejectSystemIpv6Dns = !dnsProxyActive && !environment.hasIpv6OnlyNetworkDns(),
+                        blockQuic = blockQuic,
+                        forcedProxyUids = appRoutingPlan.ruleIgnoringProxyUids(),
                     )
                 },
             ),
@@ -1295,6 +1305,9 @@ class ConnectionManager(
     ): Boolean {
         val applied = if (runtimeSettings.rootConnectionBackend != RootConnectionBackend.Tproxy) {
             val dnsProxyActive = stateStore.read()?.dnsProxyPid != null
+            val overrideFakeDnsPools = xrayBinary.readOverrideConfig()?.let(configGenerator::extractOverrideFakeDnsPools)
+            val effectiveFakeDnsIpv4 = overrideFakeDnsPools?.first ?: runtimeSettings.fakeDnsIpv4Pool
+            val effectiveFakeDnsIpv6 = overrideFakeDnsPools?.second ?: runtimeSettings.fakeDnsIpv6Pool
             activeRouting.applyAppRoutingChanges(
                 connectedState = connectedState,
                 tunName = connectedState.tunName,
@@ -1303,8 +1316,9 @@ class ConnectionManager(
                 allowIpv6 = runtimeSettings.allowIpv6,
                 tunnelTetheredClients = runtimeSettings.tunnelTetheredClients,
                 bypassLan = runtimeSettings.bypassLan,
-                fakeDnsIpv4Pool = runtimeSettings.fakeDnsIpv4Pool.takeIf { dnsProxyActive },
-                fakeDnsIpv6Pool = runtimeSettings.fakeDnsIpv6Pool.takeIf { dnsProxyActive && runtimeSettings.allowIpv6 },
+                blockQuic = runtimeSettings.blockQuic,
+                fakeDnsIpv4Pool = effectiveFakeDnsIpv4.takeIf { dnsProxyActive },
+                fakeDnsIpv6Pool = effectiveFakeDnsIpv6.takeIf { dnsProxyActive && runtimeSettings.allowIpv6 },
             )
         } else {
             tproxyRouting.applyAppRoutingChanges(connectedState, runtimeSettings)

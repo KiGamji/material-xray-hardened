@@ -268,6 +268,11 @@ class SettingsViewModel(
             reloadActiveConnectionIfConnected()
         }
     }
+    fun setBlockQuic(enabled: Boolean) = viewModelScope.launch {
+        if (enabled == currentSettings().blockQuic) return@launch
+        settingsRepo.setBlockQuic(enabled)
+        reloadActiveConnectionIfConnected()
+    }
     fun setBypassCaptivePortal(enabled: Boolean) = viewModelScope.launch {
         if (enabled == currentSettings().bypassCaptivePortal) return@launch
         settingsRepo.setBypassCaptivePortal(enabled)

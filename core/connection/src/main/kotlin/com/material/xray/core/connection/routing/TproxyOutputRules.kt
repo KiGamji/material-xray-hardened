@@ -231,6 +231,9 @@ internal fun tproxyOutputRules(
     }
     ruleGroups.forEach { group ->
         tproxyUidRanges(group.uids).forEach { range ->
+            if (state.blockQuic) {
+                add("$tool -t mangle -A $chain -m owner --uid-owner ${range.tproxyArgument()} -p udp --dport 443 -j DROP")
+            }
             addMarkRules(tool, chain, range, group.state.mark, groupMask)
         }
     }
@@ -242,7 +245,11 @@ internal fun tproxyOutputRules(
     }
     add("$tool -t mangle -A $chain -m mark --mark $prefix/$mask -j RETURN")
     plan.routeProfileIds.toSortedSet().forEach { profileId ->
-        addMarkRules(tool, chain, appUidRangeForProfile(profileId), base.state.mark, groupMask)
+        val profileRange = appUidRangeForProfile(profileId)
+        if (state.blockQuic) {
+            add("$tool -t mangle -A $chain -m owner --uid-owner ${profileRange.tproxyArgument()} -p udp --dport 443 -j DROP")
+        }
+        addMarkRules(tool, chain, profileRange, base.state.mark, groupMask)
     }
     if (!state.connmarkTracking) {
         add(

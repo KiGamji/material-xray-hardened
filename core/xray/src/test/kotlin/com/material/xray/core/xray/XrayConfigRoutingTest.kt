@@ -612,4 +612,54 @@ class XrayConfigRoutingTest {
         ),
         applyRoutingRules = applyRoutingRules,
     )
+
+    @Test
+    fun `blockQuic blocks client UDP 443 and detected QUIC after forced routes and LAN bypass but before geoip direct`() {
+        val forcedApp = appProxyRoute(
+            inboundTag = "app-in-forced-1",
+            outboundTag = "app-proxy-forced-1",
+            applyRoutingRules = false,
+        )
+        val geoipDirect = RoutingRule(
+            id = "ru-ip",
+            name = "RU IP",
+            outboundTag = "direct",
+            ips = listOf("geoip:ru"),
+        )
+        val routing = buildRouting(
+            routingRules = listOf(geoipDirect),
+            appProxyRoutes = listOf(forcedApp),
+            bypassLan = true,
+            blockQuic = true,
+            dataInboundTags = tproxyInboundTags(listOf(forcedApp)),
+            manageDns = false,
+        )
+        val rules = routing.getValue("rules").jsonArray.map { it.jsonObject }
+
+        val forcedIndex = rules.indexOfFirst { it["outboundTag"]?.jsonPrimitive?.content == forcedApp.outboundTag }
+        val lanDomainIndex = rules.indexOfFirst {
+            it["outboundTag"]?.jsonPrimitive?.content == "direct" &&
+                it["domain"]?.jsonArray?.any { entry -> entry.jsonPrimitive.content == "geosite:private" } == true
+        }
+        val udp443BlockIndex = rules.indexOfFirst {
+            it["outboundTag"]?.jsonPrimitive?.content == "block" &&
+                it["network"]?.jsonPrimitive?.content == "udp" &&
+                it["port"]?.jsonPrimitive?.content == "443" &&
+                it["inboundTag"]?.jsonArray?.map { tag -> tag.jsonPrimitive.content } == listOf("tun-in")
+        }
+        val detectedQuicBlockIndex = rules.indexOfFirst {
+            it["outboundTag"]?.jsonPrimitive?.content == "block" &&
+                it["protocol"]?.jsonArray?.map { p -> p.jsonPrimitive.content } == listOf("quic") &&
+                it["inboundTag"]?.jsonArray?.map { tag -> tag.jsonPrimitive.content } == listOf("tun-in")
+        }
+        val geoipDirectIndex = rules.indexOfFirst {
+            it["outboundTag"]?.jsonPrimitive?.content == "direct" &&
+                it["ip"]?.jsonArray?.any { entry -> entry.jsonPrimitive.content == "geoip:ru" } == true
+        }
+
+        assertTrue(forcedIndex in 0..<lanDomainIndex)
+        assertTrue(lanDomainIndex < udp443BlockIndex)
+        assertTrue(udp443BlockIndex < detectedQuicBlockIndex)
+        assertTrue(detectedQuicBlockIndex < geoipDirectIndex)
+    }
 }

@@ -1699,6 +1699,8 @@ class ConnectionManagerTest {
             appUid: Int,
             dnsProxyActive: Boolean,
             rejectSystemIpv6Dns: Boolean,
+            blockQuic: Boolean,
+            forcedProxyUids: Set<Int>,
         ): TunManager.RoutingResult {
             applyCalls += 1
             lastAllowIpv6 = allowIpv6
@@ -1739,6 +1741,7 @@ class ConnectionManagerTest {
             dnsProxyActive: Boolean,
             fakeDnsIpv4Pool: String?,
             fakeDnsIpv6Pool: String?,
+            blockQuic: Boolean,
         ): TproxyTrafficPlan {
             val state = existingState ?: TproxyManager.createRuntimeState(
                 routeTable = routeTable + 200,
@@ -1969,6 +1972,7 @@ class ConnectionManagerTest {
             allowIpv6: Boolean,
             tunnelTetheredClients: Boolean,
             bypassLan: Boolean,
+            blockQuic: Boolean,
             fakeDnsIpv4Pool: String?,
             fakeDnsIpv6Pool: String?,
         ): Boolean {

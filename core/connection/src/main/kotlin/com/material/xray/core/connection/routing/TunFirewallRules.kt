@@ -24,8 +24,13 @@ internal object TunFirewallRules {
         allowIpv6: Boolean,
         dnsProxyActive: Boolean,
         rejectSystemIpv6Dns: Boolean,
+        blockQuic: Boolean = false,
+        forcedProxyRanges: List<IntRange> = emptyList(),
+        quicExemptIpv4Cidrs: List<String> = emptyList(),
+        quicExemptIpv6Cidrs: List<String> = emptyList(),
     ): String {
         val tun = tunName?.takeIf { it.isNotBlank() }?.let(::shellQuote)
+        val blockTunQuic = blockQuic && tun != null
         return buildList {
             if (tunName != null && tunName.isNotBlank()) {
                 val rpFilterPath = shellQuote("/proc/sys/net/ipv4/conf/$tunName/rp_filter")
@@ -37,7 +42,20 @@ internal object TunFirewallRules {
                 if (allowIpv6) {
                     addAll(systemDnsMangleSetup(IPV6, tun, fwmark, appUid, bypassedRanges))
                 }
-                addAll(systemDnsFilterSetup(IPV4, tun, fwmark, appUid, bypassedRanges, rejectPort53 = false))
+                addAll(
+                    systemDnsFilterSetup(
+                        tool = IPV4,
+                        tunName = tun,
+                        fwmark = fwmark,
+                        appUid = appUid,
+                        bypassedRanges = bypassedRanges,
+                        blockPhysicalDns = true,
+                        rejectPort53 = false,
+                        blockQuic = blockTunQuic,
+                        forcedProxyRanges = forcedProxyRanges,
+                        quicExemptCidrs = quicExemptIpv4Cidrs,
+                    ),
+                )
                 addAll(
                     systemDnsFilterSetup(
                         tool = IPV6,
@@ -45,9 +63,44 @@ internal object TunFirewallRules {
                         fwmark = fwmark,
                         appUid = appUid,
                         bypassedRanges = bypassedRanges,
+                        blockPhysicalDns = true,
                         rejectPort53 = !allowIpv6 && rejectSystemIpv6Dns,
+                        blockQuic = blockTunQuic && allowIpv6,
+                        forcedProxyRanges = forcedProxyRanges,
+                        quicExemptCidrs = quicExemptIpv6Cidrs,
                     ),
                 )
+            } else if (blockTunQuic) {
+                addAll(
+                    systemDnsFilterSetup(
+                        tool = IPV4,
+                        tunName = tun,
+                        fwmark = fwmark,
+                        appUid = appUid,
+                        bypassedRanges = bypassedRanges,
+                        blockPhysicalDns = false,
+                        rejectPort53 = false,
+                        blockQuic = true,
+                        forcedProxyRanges = forcedProxyRanges,
+                        quicExemptCidrs = quicExemptIpv4Cidrs,
+                    ),
+                )
+                if (allowIpv6) {
+                    addAll(
+                        systemDnsFilterSetup(
+                            tool = IPV6,
+                            tunName = tun,
+                            fwmark = fwmark,
+                            appUid = appUid,
+                            bypassedRanges = bypassedRanges,
+                            blockPhysicalDns = false,
+                            rejectPort53 = false,
+                            blockQuic = true,
+                            forcedProxyRanges = forcedProxyRanges,
+                            quicExemptCidrs = quicExemptIpv6Cidrs,
+                        ),
+                    )
+                }
             }
         }.ifEmpty { listOf("true") }.shellAnd()
     }
@@ -279,16 +332,41 @@ internal object TunFirewallRules {
         fwmark: Int,
         appUid: Int,
         bypassedRanges: List<IntRange>,
+        blockPhysicalDns: Boolean,
         rejectPort53: Boolean,
+        blockQuic: Boolean = false,
+        forcedProxyRanges: List<IntRange> = emptyList(),
+        quicExemptCidrs: List<String> = emptyList(),
     ): List<String> = buildList {
         val udpReject = if (tool == IPV6) "REJECT --reject-with icmp6-no-route" else "REJECT --reject-with icmp-port-unreachable"
         add("$tool -t filter -N $SYSTEM_DNS_FILTER_CHAIN 2>/dev/null || $tool -t filter -F $SYSTEM_DNS_FILTER_CHAIN")
-        addAll(systemDnsExemptions(tool, "filter", SYSTEM_DNS_FILTER_CHAIN, tunName, fwmark, appUid, bypassedRanges))
-        add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p tcp --dport 853 -j REJECT --reject-with tcp-reset")
-        add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p udp --dport 853 -j $udpReject")
-        if (rejectPort53) {
-            add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
-            add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p udp --dport 53 -j $udpReject")
+        if (blockQuic && tunName != null) {
+            if (appUid > 0) {
+                add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -m owner --gid-owner $appUid -j RETURN")
+                add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -m owner --uid-owner $appUid -j RETURN")
+            }
+            if (fwmark > 0) {
+                add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -m mark --mark $fwmark -j RETURN")
+            }
+            (bypassedRanges + forcedProxyRanges).distinct().forEach { range ->
+                add(
+                    "$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -o $tunName " +
+                        "-m owner --uid-owner ${rangeArgument(range)} -p udp --dport 443 -j RETURN",
+                )
+            }
+            quicExemptCidrs.forEach { cidr ->
+                add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -o $tunName -d $cidr -p udp --dport 443 -j RETURN")
+            }
+            add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -o $tunName -p udp --dport 443 -j $udpReject")
+        }
+        if (blockPhysicalDns) {
+            addAll(systemDnsExemptions(tool, "filter", SYSTEM_DNS_FILTER_CHAIN, tunName, fwmark, appUid, bypassedRanges))
+            add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p tcp --dport 853 -j REJECT --reject-with tcp-reset")
+            add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p udp --dport 853 -j $udpReject")
+            if (rejectPort53) {
+                add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p tcp --dport 53 -j REJECT --reject-with tcp-reset")
+                add("$tool -t filter -A $SYSTEM_DNS_FILTER_CHAIN -p udp --dport 53 -j $udpReject")
+            }
         }
         add("$tool -t filter -C OUTPUT -j $SYSTEM_DNS_FILTER_CHAIN 2>/dev/null || $tool -t filter -I OUTPUT 1 -j $SYSTEM_DNS_FILTER_CHAIN")
     }

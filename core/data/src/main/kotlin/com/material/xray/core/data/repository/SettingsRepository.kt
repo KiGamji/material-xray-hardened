@@ -62,6 +62,7 @@ data class SettingsSnapshot(
     val useRootService: Boolean,
     val rootConnectionBackend: RootConnectionBackend,
     val bypassLan: Boolean,
+    val blockQuic: Boolean = true,
     val bypassCaptivePortal: Boolean = true,
     val tunnelTetheredClients: Boolean,
     val deviceTunnel: Boolean,
@@ -135,6 +136,7 @@ class SettingsRepository(
         val AUTO_CONNECT = booleanPreferencesKey("auto_connect")
         val BLOCK_CONNECTIONS_WITHOUT_VPN = booleanPreferencesKey("block_connections_without_vpn")
         val BYPASS_LAN = booleanPreferencesKey("bypass_lan")
+        val BLOCK_QUIC = booleanPreferencesKey("block_quic")
         val BYPASS_CAPTIVE_PORTAL = booleanPreferencesKey("bypass_captive_portal")
         val TUNNEL_TETHERED_CLIENTS = booleanPreferencesKey("tunnel_tethered_clients")
         val DEVICE_TUNNEL = booleanPreferencesKey("device_tunnel")
@@ -251,6 +253,7 @@ class SettingsRepository(
     val autoConnect: Flow<Boolean> = store.data.map { it[AUTO_CONNECT] ?: false }
     val blockConnectionsWithoutVpn: Flow<Boolean> = store.data.map { it[BLOCK_CONNECTIONS_WITHOUT_VPN] ?: false }
     val bypassLan: Flow<Boolean> = store.data.map { it[BYPASS_LAN] ?: true }
+    val blockQuic: Flow<Boolean> = store.data.map { it[BLOCK_QUIC] ?: true }
     val bypassCaptivePortal: Flow<Boolean> = store.data.map { it[BYPASS_CAPTIVE_PORTAL] ?: true }
     val tunnelTetheredClients: Flow<Boolean> = store.data.map { it[TUNNEL_TETHERED_CLIENTS] ?: false }
     val deviceTunnel: Flow<Boolean> = store.data.map { it[DEVICE_TUNNEL] ?: true }
@@ -456,6 +459,7 @@ class SettingsRepository(
             useRootService = prefs[USE_ROOT_SERVICE] ?: false,
             rootConnectionBackend = RootConnectionBackend.fromValue(prefs[ROOT_CONNECTION_BACKEND]),
             bypassLan = prefs[BYPASS_LAN] ?: true,
+            blockQuic = prefs[BLOCK_QUIC] ?: true,
             bypassCaptivePortal = prefs[BYPASS_CAPTIVE_PORTAL] ?: true,
             tunnelTetheredClients = prefs[TUNNEL_TETHERED_CLIENTS] ?: false,
             deviceTunnel = prefs[DEVICE_TUNNEL] ?: true,
@@ -534,6 +538,7 @@ class SettingsRepository(
             logLevel = xrayLogLevel.first(),
             defaultOutbound = defaultOutbound.first(),
             bypassLan = bypassLan.first(),
+            blockQuic = blockQuic.first(),
             bypassCaptivePortal = bypassCaptivePortal.first(),
             tunnelTetheredClients = tunnelTetheredClients.first(),
             otherVpnMode = otherVpnMode.first(),
@@ -588,6 +593,7 @@ class SettingsRepository(
     suspend fun setAutoConnect(enabled: Boolean) = store.edit { it[AUTO_CONNECT] = enabled }
     suspend fun setBlockConnectionsWithoutVpn(enabled: Boolean) = store.edit { it[BLOCK_CONNECTIONS_WITHOUT_VPN] = enabled }
     suspend fun setBypassLan(enabled: Boolean) = store.edit { it[BYPASS_LAN] = enabled }
+    suspend fun setBlockQuic(enabled: Boolean) = store.edit { it[BLOCK_QUIC] = enabled }
     suspend fun setBypassCaptivePortal(enabled: Boolean) = store.edit { it[BYPASS_CAPTIVE_PORTAL] = enabled }
     suspend fun setTunnelTetheredClients(enabled: Boolean) = store.edit { it[TUNNEL_TETHERED_CLIENTS] = enabled }
     suspend fun setDeviceTunnel(enabled: Boolean) = store.edit { it[DEVICE_TUNNEL] = enabled }
@@ -936,6 +942,7 @@ class SettingsRepository(
             map["auto_connect"]?.let { prefs[AUTO_CONNECT] = it.toBooleanStrictOrNull() ?: false }
             map["block_connections_without_vpn"]?.toBooleanStrictOrNull()?.let { prefs[BLOCK_CONNECTIONS_WITHOUT_VPN] = it }
             map["bypass_lan"]?.toBooleanStrictOrNull()?.let { prefs[BYPASS_LAN] = it }
+            map["block_quic"]?.toBooleanStrictOrNull()?.let { prefs[BLOCK_QUIC] = it }
             map["bypass_captive_portal"]?.toBooleanStrictOrNull()?.let { prefs[BYPASS_CAPTIVE_PORTAL] = it }
             map["tunnel_tethered_clients"]
                 ?.toBooleanStrictOrNull()

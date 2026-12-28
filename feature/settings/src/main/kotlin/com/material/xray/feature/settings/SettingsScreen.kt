@@ -229,6 +229,7 @@ fun SettingsScreen(
     val useRootService = settings.useRootService
     val rootConnectionBackend = settings.rootConnectionBackend
     val bypassLan = settings.bypassLan
+    val blockQuic = settings.blockQuic
     val bypassCaptivePortal = settings.bypassCaptivePortal
     val ipv6Mode = settings.ipv6Mode
     val xrayBufferSizeKiB = settings.xrayBufferSizeKiB
@@ -570,7 +571,15 @@ fun SettingsScreen(
                             title = stringResource(R.string.settings_bypass_lan_title),
                             description = stringResource(R.string.settings_bypass_lan_description),
                             checked = bypassLan,
-                            onCheckedChange = { viewModel.setBypassLan(it) },
+                            onCheckedChange = viewModel::setBypassLan,
+                        )
+
+                        Spacer(Modifier.height(SettingsItemSpacing))
+                        SettingsSwitchRow(
+                            title = stringResource(R.string.settings_block_quic_title),
+                            description = stringResource(R.string.settings_block_quic_description),
+                            checked = blockQuic,
+                            onCheckedChange = viewModel::setBlockQuic,
                         )
 
                         AnimatedOptionContent(visible = showAdvancedOptions) {

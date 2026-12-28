@@ -32,14 +32,13 @@ data class AppRoutingPlan(
         .filter { uid -> !isApplicationUid(uid) && isExplicitlyRoutableUid(uid) }
         .toSet()
 
-    fun forcedProxyUids(): Set<Int> {
-        val forcedRouteUids = tunRoutes.asSequence()
-            .zip(proxyServerIds.asSequence())
-            .filter { (_, routeKey) -> routeKey < 0L && routeKey != Long.MIN_VALUE }
-            .flatMap { (route, _) -> route.uids.asSequence() }
-            .toSet()
-        return explicitSystemProxyUids() + forcedRouteUids
-    }
+    fun ruleIgnoringProxyUids(): Set<Int> = tunRoutes.asSequence()
+        .zip(proxyServerIds.asSequence())
+        .filter { (_, routeKey) -> routeKey < 0L && routeKey != Long.MIN_VALUE }
+        .flatMap { (route, _) -> route.uids.asSequence() }
+        .toSet()
+
+    fun forcedProxyUids(): Set<Int> = explicitSystemProxyUids() + ruleIgnoringProxyUids()
 }
 
 interface RoutingPlanBuilder {

@@ -25,9 +25,10 @@ Reordering subscription rules or categories switches **Routing policy** to manua
 
 A fresh install starts with no custom rules, so all traffic follows your default outbound (while DNS and LAN service rules still apply). The empty screen — and **Apply preset** in the menu — offers regional presets for **Russia**, **China** and **Iran**. Each preset appends the rules that aren't already present:
 
+- **Block ads** (off): `geosite:category-ads-all` goes to `block` (placed above regional bypass so domain blocks take precedence).
 - **Regional bypass** (on): routes local domains and IPs to `direct` — `.ru`, `.su`, `.рф`, `geosite:category-ru` and `geoip:ru` for Russia; `.cn`, `geosite:cn` and `geoip:cn` for China; `.ir`, `.ایران`, `geosite:category-ir` and `geoip:ir` for Iran.
-- **Block QUIC** (on): connections Xray sniffs as QUIC go to `block`, so apps fall back to TCP. TCP through the proxy usually costs the phone less CPU than QUIC over UDP.
-- **Block ads** (off): `geosite:category-ads-all` goes to `block`.
+
+QUIC and UDP port 443 blocking is controlled globally in **Settings → Block QUIC** (on by default).
 
 Toggle or edit any rule after applying a preset, or use **Clear custom rules** from the menu to start fresh.
 
@@ -36,6 +37,7 @@ Toggle or edit any rule after applying a preset, or use **Clear custom rules** f
 | Field | Example | Notes |
 | --- | --- | --- |
 | **Outbound tag** | `proxy`, `direct`, `block` | Where matching traffic goes. |
+| **Network** | `TCP & UDP`, `TCP`, `UDP` | Transport layer filter. Stays conjunctive across **Any condition group (OR)** domain/IP clauses. |
 | **Domains** | `domain:example.com, geosite:google` | Comma-separated, in Xray's domain syntax. |
 | **IPs** | `geoip:ru, 1.2.3.0/24` | Comma-separated CIDRs or geoip lists. |
 | **Port** | `443` or `1000-2000` | A single port or a range. |
@@ -44,10 +46,10 @@ Toggle or edit any rule after applying a preset, or use **Clear custom rules** f
 **Match mode** decides how filled fields combine:
 
 - **All conditions (AND)** keeps everything in one Xray rule. Traffic must match every filled field.
-- **Any condition group (OR)** turns each filled field into its own Xray rule. Traffic can match any one of them.
+- **Any condition group (OR)** turns each filled domain/IP/port/protocol group into its own Xray rule while keeping any chosen **Network** (`TCP` or `UDP`) attached to each clause.
 
-:::caution
-A rule with no conditions matches **all** traffic, so no rule below it is ever reached. The editor warns you before you save one.
+:::note
+A rule must define at least one condition (domain, IP, port, network or protocol). To change what happens when no rule matches, use **Settings → Default outbound**.
 :::
 
 ## Geodata

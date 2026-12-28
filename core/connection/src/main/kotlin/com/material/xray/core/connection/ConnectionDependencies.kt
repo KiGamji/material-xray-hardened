@@ -219,6 +219,7 @@ interface TproxyRoutingGateway {
         dnsProxyActive: Boolean = false,
         fakeDnsIpv4Pool: String? = null,
         fakeDnsIpv6Pool: String? = null,
+        blockQuic: Boolean = false,
     ): TproxyTrafficPlan
 
     fun usesDynamicLocalAddresses(): Boolean = false
@@ -255,6 +256,7 @@ class TproxyManagerRoutingGateway(
         dnsProxyActive: Boolean,
         fakeDnsIpv4Pool: String?,
         fakeDnsIpv6Pool: String?,
+        blockQuic: Boolean,
     ): TproxyTrafficPlan {
         val inboundTags = if (appRoutingPlan.proxyRoutes.isEmpty()) {
             appRoutingPlan.proxyServerIds.mapIndexed { index, routeKey ->
@@ -310,6 +312,7 @@ class TproxyManagerRoutingGateway(
             fakeDnsIpv4Pool = fakeDnsIpv4Pool,
             fakeDnsIpv6Pool = fakeDnsIpv6Pool,
             connmarkTracking = connmarkTracking,
+            blockQuic = blockQuic,
         )
         require(state.groups.map { it.routeKey } == routeIdentities.map { it.first }) {
             "TPROXY traffic group topology changed"

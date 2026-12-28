@@ -33,6 +33,7 @@ internal class RawConfigTunInjector(
         logLevel: XrayLogLevel,
         defaultOutbound: XrayOutbound,
         bypassLan: Boolean,
+        blockQuic: Boolean = false,
         allowIpv6: Boolean = false,
         routingRules: List<RoutingRule>,
         profileRoutingInsertIndex: Int = routingRules.size,
@@ -153,6 +154,7 @@ internal class RawConfigTunInjector(
                     }
                 },
                 bypassLan = bypassLan,
+                blockQuic = blockQuic,
                 dnsServers = dnsServers,
                 domesticDnsServers = domesticDnsServers,
                 syntheticDnsAddress = syntheticDnsAddress,

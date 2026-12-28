@@ -5,6 +5,8 @@
     <string name="settings_connectivity_title">Подключение</string>
     <string name="settings_bypass_lan_title">Обход локальной сети</string>
     <string name="settings_bypass_lan_description">Направлять трафик к частным IP-адресам и доменам напрямую</string>
+    <string name="settings_block_quic_title">Блокировать QUIC</string>
+    <string name="settings_block_quic_description">Блокировать UDP порт 443 и QUIC, чтобы приложения переходили на TCP для точной маршрутизации по доменам</string>
     <string name="settings_bypass_captive_portal_title">Обход страниц входа Wi-Fi</string>
     <string name="settings_bypass_captive_portal_description">Разрешать системному приложению входа в сети Wi-Fi подключаться напрямую</string>
     <string name="settings_ipv6_mode_label">Подключения IPv6</string>

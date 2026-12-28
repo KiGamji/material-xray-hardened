@@ -126,6 +126,39 @@ class TproxyManagerHardeningTest {
         assertEquals(syntaxOut, 0, syntaxProc.exitValue())
     }
 
+    @Test
+    fun `blockQuic drops UDP 443 for routed groups and profiles while exempting appUid, bypassUids, and forced groups`() {
+        val state = TproxyManager.createRuntimeState(
+            routeTable = 300,
+            groups = listOf(Long.MAX_VALUE to "tproxy-in-default", -5L to "app-in-forced-5", 7L to "app-in-7"),
+            ports = listOf(48_321, 48_322, 48_323),
+            allowIpv6 = false,
+            bypassLan = true,
+            blockQuic = true,
+        )
+        val plan = TproxyTrafficPlan(
+            runtimeState = state,
+            groups = listOf(
+                TproxyTrafficGroup(state.groups[0], emptySet(), isBase = true),
+                TproxyTrafficGroup(state.groups[1], setOf(10_040)),
+                TproxyTrafficGroup(state.groups[2], setOf(10_030)),
+            ),
+            bypassUids = setOf(APP_UID, 10_020),
+            routeProfileIds = setOf(0),
+        )
+
+        val command = TproxyManager.activationCommand(plan, APP_UID)
+        val forcedIndex = command.indexOf("--uid-owner 10040 -p udp -j MARK")
+        val bypassIndex = command.indexOf("--uid-owner 10020 -j RETURN")
+        val ruleGroupQuicDropIndex = command.indexOf("--uid-owner 10030 -p udp --dport 443 -j DROP")
+        val profileQuicDropIndex = command.indexOf("--uid-owner 10000-99999 -p udp --dport 443 -j DROP")
+
+        assertTrue(bypassIndex in 0..<forcedIndex)
+        assertTrue(forcedIndex < ruleGroupQuicDropIndex)
+        assertTrue(ruleGroupQuicDropIndex < profileQuicDropIndex)
+        assertFalse(command.contains("--uid-owner 10040 -p udp --dport 443 -j DROP"))
+    }
+
     private fun plan(
         allowIpv6: Boolean = false,
         tetherUpstreamInterface: String? = null,
