@@ -2,6 +2,7 @@ package com.material.xray.core.xray
 
 import com.material.xray.core.model.FakeDnsSettings
 import com.material.xray.core.model.RoutingRule
+import com.material.xray.core.model.RoutingRuleOperator
 import com.material.xray.core.model.SubscriptionRouting
 import com.material.xray.core.model.XrayOutbound
 import com.material.xray.core.model.isIpv4DnsServerLiteral
@@ -107,12 +108,18 @@ fun buildDns(
         "servers",
         buildJsonArray {
             // Listed first so the VPN's own zone wins over any other server matching the same names.
-            otherVpnDns?.serversFor(allowIpv6)?.forEach { server ->
+            // Marking the last VPN resolver finalQuery prevents private zone lookups from falling
+            // back to public default resolvers while still trying every resolver in the VPN zone.
+            val vpnServers = otherVpnDns?.serversFor(allowIpv6).orEmpty()
+            vpnServers.forEachIndexed { index, server ->
                 add(
                     buildJsonObject {
                         put("address", server)
-                        put("domains", buildJsonArray { otherVpnDns.domains.forEach { add("domain:$it") } })
+                        put("domains", buildJsonArray { otherVpnDns!!.domains.forEach { add("domain:$it") } })
                         put("skipFallback", true)
+                        if (index == vpnServers.lastIndex) {
+                            put("finalQuery", true)
+                        }
                         put("tag", OTHER_VPN_DNS_TAG)
                     },
                 )
@@ -319,14 +326,27 @@ internal fun JsonObject.withRouteTarget(target: XrayRouteTarget): JsonObject = w
 }
 
 private fun directDomains(routingRules: List<RoutingRule>, bypassLan: Boolean): List<String> = buildSet {
+    val claimedNonDirectDomains = mutableSetOf<String>()
     if (bypassLan) add("geosite:private")
     routingRules
         .asSequence()
-        .filter { it.enabled && it.outboundTag == "direct" }
-        .flatMap { it.domains.asSequence() }
-        .map { it.trim() }
-        .filter { it.isNotEmpty() }
-        .forEach(::add)
+        .filter { it.enabled && it.domains.isNotEmpty() }
+        .forEach { rule ->
+            // Under AND, extra IP/port/protocol qualifiers restrict the traffic match, so sending
+            // every lookup for that domain to unencrypted domestic DNS would overmatch.
+            val hasUnconditionalDomains = rule.operator == RoutingRuleOperator.OR ||
+                (rule.ips.isEmpty() && rule.port.isNullOrBlank() && rule.protocols.isEmpty())
+            if (!hasUnconditionalDomains) return@forEach
+            val domains = rule.domains
+                .asSequence()
+                .map(String::trim)
+                .filter(String::isNotEmpty)
+            if (rule.outboundTag == "direct") {
+                domains.filterNot { it in claimedNonDirectDomains }.forEach(::add)
+            } else {
+                domains.forEach(claimedNonDirectDomains::add)
+            }
+        }
 }.toList()
 
 private fun dnsProxyRoutingRule(dnsProxyInboundTags: List<String>) = buildJsonObject {

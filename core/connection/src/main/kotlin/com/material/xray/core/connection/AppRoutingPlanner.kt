@@ -92,31 +92,32 @@ class AppRoutingPlanner(
         val routeProfileIds = (appSnapshot.profileIds + (assignmentUids + autoBypassUids).map(::profileIdForUid)).ifEmpty { setOf(0) }
         val expandSdkSandbox = appSnapshot.supportsSdkSandboxUids
 
-        val directUids = expandWithSdkSandboxUids(assignmentsWithUid.directUids() + autoBypassUids, expandSdkSandbox)
         val blockedUids = expandWithSdkSandboxUids(assignmentsWithUid.blockedUids(), expandSdkSandbox)
+        val directUids = expandWithSdkSandboxUids(assignmentsWithUid.directUids() + autoBypassUids, expandSdkSandbox) - blockedUids
 
         if (!includeTunRoutes) {
             return emptyPlan(directUids, blockedUids, routeProfileIds)
         }
 
+        val nonProxiedUids = directUids + blockedUids
         val explicitDefaultSelected = assignmentsWithUid
             .filter { it.route.mode == AppRouteMode.DefaultSelected && !it.route.alwaysProxied }
             .map { it.uid }
-            .filter { it > 0 && it !in directUids }
+            .filter { it > 0 && it !in nonProxiedUids }
             .toSet()
         val defaultProxyUids = expandWithSdkSandboxUids(
             explicitDefaultSelected,
             expandSdkSandbox,
-        ) - directUids
+        ) - nonProxiedUids
         val alwaysProxiedUids = expandWithSdkSandboxUids(
             assignmentsWithUid
                 .filter { it.route.mode == AppRouteMode.DefaultSelected && it.route.alwaysProxied }
                 .map { it.uid },
             expandSdkSandbox,
-        ) - directUids
+        ) - nonProxiedUids
 
         val proxyAssignments = assignmentsWithUid
-            .filter { it.uid !in directUids }
+            .filter { it.uid !in nonProxiedUids }
             .proxyAssignments()
 
         if (defaultProxyUids.isEmpty() && alwaysProxiedUids.isEmpty() && proxyAssignments.isEmpty()) {

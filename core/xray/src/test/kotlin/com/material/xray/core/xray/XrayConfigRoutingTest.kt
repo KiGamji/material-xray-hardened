@@ -420,6 +420,51 @@ class XrayConfigRoutingTest {
     }
 
     @Test
+    fun `buildDns excludes constrained AND direct rules and domains shadowed by earlier block or proxy rules`() {
+        val dns = buildDns(
+            servers = "1.1.1.1",
+            domesticServers = "77.88.8.8",
+            routingRules = listOf(
+                RoutingRule(
+                    id = "block-sub",
+                    name = "Block subdomain",
+                    outboundTag = "block",
+                    domains = listOf("domain:blocked.example"),
+                ),
+                RoutingRule(
+                    id = "proxy-sub",
+                    name = "Proxy subdomain",
+                    outboundTag = "proxy",
+                    domains = listOf("domain:corp.example"),
+                ),
+                RoutingRule(
+                    id = "port-direct",
+                    name = "Port-constrained direct",
+                    outboundTag = "direct",
+                    domains = listOf("domain:port8443.example"),
+                    port = "8443",
+                    operator = RoutingRuleOperator.AND,
+                ),
+                RoutingRule(
+                    id = "or-direct",
+                    name = "Regional OR direct",
+                    outboundTag = "direct",
+                    domains = listOf("domain:blocked.example", "domain:corp.example", "domain:regional.example"),
+                    ips = listOf("geoip:ru"),
+                    operator = RoutingRuleOperator.OR,
+                ),
+            ),
+            bypassLan = false,
+        )
+
+        val domestic = dns.getValue("servers").jsonArray.mapNotNull { it as? JsonObject }.single()
+        assertEquals(
+            listOf("domain:regional.example"),
+            domestic.getValue("domains").jsonArray.map { it.jsonPrimitive.content },
+        )
+    }
+
+    @Test
     fun `buildRouting omits domestic upstream rule without direct domains`() {
         val routing = buildRouting(
             routingRules = emptyList(),

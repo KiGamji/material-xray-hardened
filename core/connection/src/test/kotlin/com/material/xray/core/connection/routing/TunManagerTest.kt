@@ -736,6 +736,34 @@ class TunManagerTest {
         assertEquals("rmnet_data0", TunManager.PhysicalRoute("v4-rmnet_data0", null, "main").ipv6Dev)
     }
 
+    @Test
+    fun `applyRouting gives blockedUids precedence over bypassUids while keeping appUid exempt`() = runTest {
+        val commands = mutableListOf<String>()
+        val manager = TunManager { command ->
+            commands += command
+            successfulCommand()
+        }
+
+        val result = manager.applyRouting(
+            tunName = "xray0",
+            routeTable = 100,
+            bypassTable = 101,
+            fwmark = 255,
+            allowIpv6 = false,
+            physicalRoute = TunManager.PhysicalRoute("wlan0", "192.168.1.1", "main"),
+            bypassUids = setOf(10_429, 10_500),
+            blockedUids = setOf(10_429, 10_500),
+            appUid = 10_429,
+        )
+
+        assertTrue(result.success)
+        val joined = commands.joinToString("\n")
+        assertTrue(joined.contains("rule add iif lo uidrange 10500-10500 table 103 prio 9980"))
+        assertFalse(joined.contains("uidrange 10429-10429 table 103"))
+        assertTrue(joined.contains("rule add iif lo uidrange 10000-10428 table 100 prio 9990"))
+        assertTrue(joined.contains("rule add iif lo uidrange 10430-10499 table 100 prio 9990"))
+    }
+
     private fun shProcess(command: String, syntaxOnly: Boolean = false): ProcessBuilder {
         val flag = if (syntaxOnly) "-n -c" else "-c"
         return ProcessBuilder("sh", "-c", "set -f; IFS=; exec sh $flag \$MXRAY_TEST_CMD").apply {

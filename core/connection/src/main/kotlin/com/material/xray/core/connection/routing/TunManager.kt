@@ -315,8 +315,11 @@ class TunManager internal constructor(
             .plus(appTunRoutes.map { it.routeTable })
             .distinct()
         val appUids = appTunRoutes.flatMap { it.uids }.toSet()
-        val effectiveBlockedUids = blockedUids - bypassUids
-        val routedProfileIds = (routeProfileIds + (bypassUids + effectiveBlockedUids + appUids).map(::profileIdForUid))
+        // Block wins over Direct/Bypass on shared Android UIDs (matching TPROXY and RootKillSwitch),
+        // while keeping the app's own control UID exempt.
+        val effectiveBlockedUids = if (appUid > 0) blockedUids - appUid else blockedUids
+        val effectiveBypassUids = bypassUids - effectiveBlockedUids
+        val routedProfileIds = (routeProfileIds + (effectiveBypassUids + effectiveBlockedUids + appUids).map(::profileIdForUid))
             .filter { it >= 0 }
             .toSet()
             .ifEmpty { setOf(0) }
@@ -326,7 +329,7 @@ class TunManager internal constructor(
         val guardResult = installRoutingUpdateGuard(
             updateGuardTable,
             routedProfileIds,
-            bypassUids,
+            effectiveBypassUids,
             appUids + effectiveBlockedUids,
         )
         if (!guardResult.success) return guardResult
@@ -334,7 +337,7 @@ class TunManager internal constructor(
         val uidRoutingCommands = buildFamilyUidRoutingCommands(
             routeTable = routeTable,
             blockTable = blockTable,
-            bypassUids = bypassUids,
+            bypassUids = effectiveBypassUids,
             blockedUids = effectiveBlockedUids,
             appUids = appUids,
             appTunRoutes = appTunRoutes,
@@ -346,7 +349,7 @@ class TunManager internal constructor(
         val ipv6UidRoutingCommands = buildFamilyUidRoutingCommands(
             routeTable = routeTable,
             blockTable = blockTable,
-            bypassUids = bypassUids,
+            bypassUids = effectiveBypassUids,
             blockedUids = effectiveBlockedUids,
             appUids = appUids,
             appTunRoutes = appTunRoutes,
@@ -410,7 +413,7 @@ class TunManager internal constructor(
             tunName = tunName,
             fwmark = effectiveFwmark,
             appUid = appUid,
-            bypassedRanges = includedUidRanges(bypassUids - appUid),
+            bypassedRanges = includedUidRanges(effectiveBypassUids - appUid),
             allowIpv6 = allowIpv6,
             dnsProxyActive = dnsProxyActive,
             rejectSystemIpv6Dns = rejectSystemIpv6Dns,
@@ -469,7 +472,12 @@ class TunManager internal constructor(
             installedLocalAddresses = emptyList()
         }
 
-        val guardRemoval = removeRoutingUpdateGuard(updateGuardTable, routedProfileIds, bypassUids, appUids)
+        val guardRemoval = removeRoutingUpdateGuard(
+            updateGuardTable,
+            routedProfileIds,
+            effectiveBypassUids,
+            appUids + effectiveBlockedUids,
+        )
         return if (guardRemoval.success) {
             guardRemoval.copy(
                 tetherDynamicLocalAddresses = tetherDynamicLocalAddresses,

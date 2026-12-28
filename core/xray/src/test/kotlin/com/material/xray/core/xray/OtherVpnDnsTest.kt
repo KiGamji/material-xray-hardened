@@ -64,6 +64,7 @@ class OtherVpnDnsTest {
         assertEquals("100.100.100.100", vpnServer.getValue("address").jsonPrimitive.content)
         assertEquals(listOf("domain:van-morpho.ts.net"), vpnServer.getValue("domains").jsonArray.map { it.jsonPrimitive.content })
         assertTrue(vpnServer.getValue("skipFallback").jsonPrimitive.boolean)
+        assertTrue(vpnServer.getValue("finalQuery").jsonPrimitive.boolean)
         // IPv6 is off, so the VPN's IPv6 resolver is left out.
         assertEquals(1, servers.count { (it as? JsonObject)?.get("tag")?.jsonPrimitive?.content == "other-vpn-dns" })
 
@@ -90,6 +91,9 @@ class OtherVpnDnsTest {
             .filter { it["tag"]?.jsonPrimitive?.content == "other-vpn-dns" }
 
         assertEquals(listOf("100.100.100.100", "fd7a:115c:a1e0::53"), servers.map { it.getValue("address").jsonPrimitive.content })
+        // Only the last resolver in the VPN zone marks finalQuery so Xray tries every VPN resolver before stopping.
+        assertTrue("finalQuery" !in servers[0])
+        assertTrue(servers[1].getValue("finalQuery").jsonPrimitive.boolean)
     }
 
     @Test
