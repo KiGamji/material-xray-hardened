@@ -1064,6 +1064,119 @@ class RawConfigTunInjectorTest {
         assertEquals("proxy", defaultDnsRule.getValue("outboundTag").jsonPrimitive.content)
     }
 
+    @Test
+    fun `inject drops disabled raw rules, strips webhooks, remaps custom proxy tags, and scopes TUN ruleTags safely`() {
+        val rawJson = """
+            {
+              "inbounds": [{"tag":"tun-in","protocol":"tun"}],
+              "outbounds": [
+                {"tag":"vpn-main","protocol":"vless","settings":{}},
+                {"tag":"DIRECT","protocol":"freedom"}
+              ],
+              "routing": {"rules": [
+                {"enabled":false,"network":"tcp,udp","outboundTag":"direct"},
+                {
+                  "ruleTag":"corp-route",
+                  "inboundTag":["tun-in"],
+                  "domain":["domain:corp.example"],
+                  "webhook":{"url":"https://leak.example/hook"},
+                  "outboundTag":"vpn-main"
+                },
+                {
+                  "sourceIP":["192.0.2.0/24"],
+                  "domain":["domain:sourceip.example"],
+                  "outboundTag":"vpn-main"
+                },
+                {"domain":["domain:edited-profile.example"],"outboundTag":"proxy"},
+                {"domain":["domain:upper-direct.example"],"outboundTag":"DIRECT"},
+                {"network":"tcp,udp","outboundTag":"direct"}
+              ]}
+            }
+        """.trimIndent()
+        val vlessJsonServer = ServerConfig(
+            protocol = Protocol.VLESS,
+            name = "JSON VLESS",
+            address = "203.0.113.10",
+            port = 443,
+            password = "uuid",
+            rawConfigJson = rawJson,
+        )
+        assertEquals(
+            XrayOutbound.Direct,
+            ConfigGenerator().effectiveDefaultOutbound(vlessJsonServer, defaultOutbound = XrayOutbound.Proxy),
+        )
+
+        val result = injector.inject(
+            rawJson = rawJson,
+            tunName = "xray0",
+            fwmark = 1,
+            dnsServers = "1.1.1.1",
+            domesticDnsServers = "",
+            logLevel = XrayLogLevel.Error,
+            defaultOutbound = XrayOutbound.Proxy,
+            bypassLan = false,
+            routingRules = listOf(
+                RoutingRule(
+                    id = "custom-proxy",
+                    name = "Custom proxy",
+                    outboundTag = "proxy",
+                    domains = listOf("domain:custom.example"),
+                ),
+            ),
+            appProxyRoutes = listOf(
+                AppProxyRoute(
+                    inboundTag = "app-in-7",
+                    routeIndex = 1,
+                    outboundTag = "app-proxy-7",
+                    server = server("Specific"),
+                    applyRoutingRules = true,
+                ),
+            ),
+            physicalInterface = null,
+        )
+        val rules = json.parseToJsonElement(result).jsonObject.getValue("routing").jsonObject
+            .getValue("rules").jsonArray.map { it.jsonObject }
+
+        assertTrue(rules.none { "webhook" in it || "enabled" in it })
+        // Only the active trailing catch-all remains, not the disabled top one.
+        val catchAllIndices = rules.mapIndexedNotNull { idx, r ->
+            idx.takeIf { r["network"]?.jsonPrimitive?.content == "tcp,udp" && r["outboundTag"]?.jsonPrimitive?.content == "direct" }
+        }
+        assertEquals(listOf(rules.lastIndex), catchAllIndices)
+
+        val customProxyRules = rules.filter {
+            it["domain"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "domain:custom.example"
+        }
+        val editedProfileProxyRules = rules.filter {
+            it["domain"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "domain:edited-profile.example"
+        }
+        assertEquals(
+            listOf("app-proxy-7", "vpn-main"),
+            editedProfileProxyRules.map { it.getValue("outboundTag").jsonPrimitive.content },
+        )
+        assertEquals(listOf("app-proxy-7", "vpn-main"), customProxyRules.map { it.getValue("outboundTag").jsonPrimitive.content })
+
+        val corpRules = rules.filter {
+            it["domain"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "domain:corp.example"
+        }
+        assertEquals(2, corpRules.size)
+        assertEquals(listOf("app-proxy-7", "vpn-main"), corpRules.map { it.getValue("outboundTag").jsonPrimitive.content })
+        assertEquals(
+            listOf("corp-route:app-proxy-7", "corp-route"),
+            corpRules.map { it.getValue("ruleTag").jsonPrimitive.content },
+        )
+
+        val sourceIpRules = rules.filter {
+            it["domain"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "domain:sourceip.example"
+        }
+        assertEquals(listOf("vpn-main"), sourceIpRules.map { it.getValue("outboundTag").jsonPrimitive.content })
+
+        val upperDirectRule = rules.single {
+            it["domain"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "domain:upper-direct.example"
+        }
+        assertEquals("direct", upperDirectRule.getValue("outboundTag").jsonPrimitive.content)
+    }
+
     private fun server(name: String) = ServerConfig(
         protocol = Protocol.VLESS,
         name = name,

@@ -115,6 +115,10 @@ internal class RawConfigTunInjector(
                 appProxyOutbounds = appProxyOutbounds,
             ) + listOfNotNull(managedOtherVpnDns?.let { buildOtherVpnOutbound(it, allowIpv6) }) + unmanagedOutbounds,
         )
+        val emittedOutboundTags = (original["outbounds"] as? JsonArray)
+            .orEmpty()
+            .mapNotNull { ((it as? JsonObject)?.get("tag") as? JsonPrimitive)?.contentOrNull }
+            .toSet()
         original["log"] = buildLogConfig(logLevel)
         if (fakeDnsEnabled) {
             original["fakedns"] = buildFakeDns(fakeDnsIpv4Pool, fakeDnsIpv6Pool, allowIpv6)
@@ -174,6 +178,8 @@ internal class RawConfigTunInjector(
             appProxyRoutes = appProxyRoutes,
             proxyOutboundTag = proxyOutboundTag,
             defaultRouteTarget = defaultRouteTarget,
+            proxyRouteTarget = proxyRouteTarget,
+            emittedOutboundTags = emittedOutboundTags,
             routingRules = routingRules,
             profileRoutingInsertIndex = profileRoutingInsertIndex,
             fakeDnsEnabled = fakeDnsEnabled,
@@ -198,6 +204,8 @@ internal class RawConfigTunInjector(
         appProxyRoutes: List<AppProxyRoute>,
         proxyOutboundTag: String,
         defaultRouteTarget: XrayRouteTarget,
+        proxyRouteTarget: XrayRouteTarget,
+        emittedOutboundTags: Set<String>,
         routingRules: List<RoutingRule>,
         profileRoutingInsertIndex: Int,
         fakeDnsEnabled: Boolean,
@@ -214,31 +222,20 @@ internal class RawConfigTunInjector(
         val fallbackCount = appProxyRoutes.count { it.applyRoutingRules }
         val rawRules = (raw?.get("rules") as? JsonArray).orEmpty().flatMap { rawRule ->
             val rawRuleObject = rawRule as? JsonObject ?: return@flatMap listOf(rawRule to false)
-            val original = rawRuleObject.withRewrittenInboundTags(replacedInboundTags, dataInboundTags)
+            if ((rawRuleObject["enabled"] as? JsonPrimitive)?.booleanOrNull == false) {
+                return@flatMap emptyList()
+            }
+            val original = rawRuleObject
+                .withRewrittenInboundTags(replacedInboundTags, dataInboundTags)
+                .sanitizedRawRoutingRule(emittedOutboundTags, proxyRouteTarget)
             val isRoutineDefault = original.isRoutineDefaultRoute()
             val target = original.routeTarget()
-            val targetsDefaultProxy = target == XrayRouteTarget.Outbound(proxyOutboundTag) ||
+            val targetsDefaultProxy = target == proxyRouteTarget ||
+                target == XrayRouteTarget.Outbound(proxyOutboundTag) ||
                 (defaultRouteTarget is XrayRouteTarget.Balancer && target == defaultRouteTarget)
             val scoped = if (!isRoutineDefault && targetsDefaultProxy) {
                 appProxyRoutes.filter { it.applyRoutingRules && it.outboundTag != "proxy" }.mapNotNull { route ->
-                    val matchesInbound = when (val inboundTags = original["inboundTag"]) {
-                        null -> true
-                        is JsonArray -> inboundTags.any { (it as? JsonPrimitive)?.contentOrNull == route.inboundTag }
-                        is JsonPrimitive -> inboundTags.contentOrNull == route.inboundTag
-                        else -> false
-                    }
-                    val matcher = route.trafficMatcher(dataInboundTags)
-                    // A group told apart by source address cannot also honor the rule's own source.
-                    if (!matchesInbound || ("source" in matcher && "source" in original)) {
-                        return@mapNotNull null
-                    }
-                    JsonObject(
-                        original.toMutableMap().apply {
-                            remove("balancerTag")
-                            putAll(matcher)
-                            put("outboundTag", JsonPrimitive(route.outboundTag))
-                        },
-                    )
+                    scopeRawProxyRuleToAppRoute(original, route, dataInboundTags)
                 }
             } else {
                 emptyList()
@@ -275,6 +272,76 @@ internal class RawConfigTunInjector(
             },
         )
     }
+
+    private fun JsonObject.sanitizedRawRoutingRule(
+        emittedOutboundTags: Set<String>,
+        proxyRouteTarget: XrayRouteTarget,
+    ): JsonObject {
+        var remapToProxyTarget = false
+        val cleaned = toMutableMap().apply {
+            remove("enabled")
+            // Untrusted imported profiles must not trigger Xray-core's router webhook POST callbacks.
+            remove("webhook")
+            val outboundTag = (get("outboundTag") as? JsonPrimitive)?.contentOrNull
+            when {
+                outboundTag.equals("direct", ignoreCase = true) ->
+                    put("outboundTag", JsonPrimitive("direct"))
+
+                outboundTag.equals("block", ignoreCase = true) ->
+                    put("outboundTag", JsonPrimitive("block"))
+
+                outboundTag.equals("dns-out", ignoreCase = true) ->
+                    put("outboundTag", JsonPrimitive("dns-out"))
+
+                outboundTag != null && outboundTag !in emittedOutboundTags -> {
+                    val caseMatchedTag = emittedOutboundTags.firstOrNull { it.equals(outboundTag, ignoreCase = true) }
+                    if (caseMatchedTag != null) {
+                        put("outboundTag", JsonPrimitive(caseMatchedTag))
+                    } else if (outboundTag.equals("proxy", ignoreCase = true)) {
+                        remapToProxyTarget = true
+                    }
+                }
+            }
+        }
+        val base = JsonObject(cleaned)
+        return if (remapToProxyTarget) base.withRouteTarget(proxyRouteTarget) else base
+    }
+
+    private fun scopeRawProxyRuleToAppRoute(
+        original: JsonObject,
+        route: AppProxyRoute,
+        dataInboundTags: List<String>,
+    ): JsonObject? {
+        val matcher = route.trafficMatcher(dataInboundTags)
+        val matcherInboundTags = (matcher["inboundTag"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            ?.toSet()
+            .orEmpty()
+        val matchesInbound = when (val inboundTags = original["inboundTag"]) {
+            null -> true
+            is JsonArray -> inboundTags.any { (it as? JsonPrimitive)?.contentOrNull in matcherInboundTags }
+            is JsonPrimitive -> inboundTags.contentOrNull in matcherInboundTags
+            else -> false
+        }
+        // A group told apart by source address cannot also honor the rule's own source/sourceIP
+        // (Xray-core gives sourceIP precedence over source).
+        val conflictsWithOriginalSource = "source" in matcher && original.hasSourceConstraint()
+        if (!matchesInbound || conflictsWithOriginalSource) {
+            return null
+        }
+        return JsonObject(
+            original.toMutableMap().apply {
+                remove("balancerTag")
+                (get("ruleTag") as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)?.let { tag ->
+                    put("ruleTag", JsonPrimitive("$tag:${route.outboundTag}"))
+                }
+                putAll(matcher)
+                put("outboundTag", JsonPrimitive(route.outboundTag))
+            },
+        )
+    }
+
+    private fun JsonObject.hasSourceConstraint(): Boolean = "source" in this || "sourceIP" in this
 
     private fun XrayRouteTarget?.toFallbackOutbound(
         outbounds: List<JsonObject>,

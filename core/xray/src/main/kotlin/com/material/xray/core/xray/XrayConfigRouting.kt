@@ -178,7 +178,14 @@ internal fun buildRouting(
     domainStrategy: String = SubscriptionRouting.DEFAULT_DOMAIN_STRATEGY,
     domainMatcher: String? = null,
     defaultRouteTarget: XrayRouteTarget = XrayRouteTarget.Outbound("proxy"),
-    proxyRouteTarget: XrayRouteTarget = defaultRouteTarget,
+    proxyRouteTarget: XrayRouteTarget = if (
+        defaultRouteTarget == XrayRouteTarget.Outbound("direct") ||
+        defaultRouteTarget == XrayRouteTarget.Outbound("block")
+    ) {
+        XrayRouteTarget.Outbound("proxy")
+    } else {
+        defaultRouteTarget
+    },
     fallbackOutbound: XrayOutbound = XrayOutbound.Proxy,
     allowIpv6: Boolean = false,
     dataInboundTags: List<String> = listOf(TUN_INBOUND_TAG),
@@ -226,6 +233,7 @@ internal fun buildRouting(
                     allowIpv6 = allowIpv6,
                     dnsServers = dnsServers,
                     defaultRouteTarget = defaultRouteTarget,
+                    proxyRouteTarget = proxyRouteTarget,
                     hasSystemServers = hasSystemServers,
                     hasDomesticDomains = hasDomesticDomains,
                     hasDomesticServers = hasDomesticServers,
@@ -250,8 +258,10 @@ internal fun buildRouting(
                                 ),
                             )
                         }
+                        add(xrayRule.withRouteTarget(proxyRouteTarget))
+                    } else {
+                        add(xrayRule)
                     }
-                    add(xrayRule)
                 }
             }
             appProxyRoutes.filter { it.applyRoutingRules }.forEach { route ->
@@ -278,6 +288,7 @@ private fun JsonArrayBuilder.addManagedDnsRules(
     allowIpv6: Boolean,
     dnsServers: String,
     defaultRouteTarget: XrayRouteTarget,
+    proxyRouteTarget: XrayRouteTarget,
     hasSystemServers: Boolean,
     hasDomesticDomains: Boolean,
     hasDomesticServers: Boolean,
@@ -286,7 +297,7 @@ private fun JsonArrayBuilder.addManagedDnsRules(
     if (interceptedDnsInboundTags.isNotEmpty()) {
         val privateDnsTarget = when {
             fakeDnsEnabled -> XrayRouteTarget.Outbound("block")
-            defaultRouteTarget == XrayRouteTarget.Outbound("direct") -> XrayRouteTarget.Outbound("proxy")
+            defaultRouteTarget == XrayRouteTarget.Outbound("direct") -> proxyRouteTarget
             else -> defaultRouteTarget
         }
         add(privateDnsRoutingRule(interceptedDnsInboundTags, privateDnsTarget))
@@ -300,6 +311,11 @@ private fun JsonArrayBuilder.addManagedDnsRules(
         add(systemDnsRoutingRule())
     }
     if (hasDomesticDomains && hasDomesticServers) add(domesticDnsRoutingRule())
+}
+
+internal fun JsonObject.withRouteTarget(target: XrayRouteTarget): JsonObject = when (target) {
+    is XrayRouteTarget.Outbound -> JsonObject(this - "balancerTag" + ("outboundTag" to JsonPrimitive(target.tag)))
+    is XrayRouteTarget.Balancer -> JsonObject(this - "outboundTag" + ("balancerTag" to JsonPrimitive(target.tag)))
 }
 
 private fun directDomains(routingRules: List<RoutingRule>, bypassLan: Boolean): List<String> = buildSet {

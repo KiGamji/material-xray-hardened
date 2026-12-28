@@ -96,6 +96,25 @@ class ProfileRoutingInspectorTest {
     }
 
     @Test
+    fun `keeps disabled routine proxy selector visible instead of hiding it as active catch-all`() {
+        val routing = ProfileRoutingInspector.inspect(
+            """
+            {
+              "routing": {
+                "rules": [
+                  {"type":"field","enabled":false,"network":"tcp,udp","outboundTag":"proxy-1"}
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+
+        requireNotNull(routing)
+        assertEquals(1, routing.rules.size)
+        assertFalse(routing.rules.single().enabled)
+    }
+
+    @Test
     fun `returns null when profile has no routing object`() {
         assertNull(ProfileRoutingInspector.inspect("{\"outbounds\": []}"))
     }

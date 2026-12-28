@@ -209,6 +209,7 @@ object ProfileRoutingInspector {
     }
 
     private fun JsonObject.isRoutineDefaultRoute(nonProxyTags: Set<String>): Boolean {
+        if ((this["enabled"] as? JsonPrimitive)?.booleanOrNull == false) return false
         val outboundTag = string("outboundTag")
         val balancerTag = string("balancerTag")
         if (outboundTag == null && balancerTag == null) return false

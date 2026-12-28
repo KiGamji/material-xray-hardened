@@ -2,7 +2,6 @@ package com.material.xray.core.xray
 
 import com.material.xray.core.model.FakeDnsSettings
 import com.material.xray.core.model.ProfileRoutingOverrideEngine
-import com.material.xray.core.model.Protocol
 import com.material.xray.core.model.RoutingRule
 import com.material.xray.core.model.ServerConfig
 import com.material.xray.core.model.SniffingMode
@@ -30,7 +29,7 @@ class ConfigGenerator {
         defaultOutbound: XrayOutbound,
         routingFallbackOutbound: XrayOutbound? = null,
     ): XrayOutbound {
-        val rawConfig = server?.rawConfigJson?.takeIf { server.protocol == Protocol.RAW && it.isNotBlank() }
+        val rawConfig = server?.rawConfigJson?.takeIf(String::isNotBlank)
         if (rawConfig != null) {
             val overridden = ProfileRoutingOverrideEngine.apply(rawConfig, server.profileRoutingOverrides)
             rawConfigDefaultOutbound(overridden)?.let { return it }
